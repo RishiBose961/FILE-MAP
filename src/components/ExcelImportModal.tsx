@@ -243,16 +243,16 @@ export function ExcelImportModal({
             {/* Preview Table */}
             <div className="max-h-60 overflow-y-auto rounded-lg border border-border">
               <table className="w-full border-collapse text-left text-xs">
-                <thead className="sticky top-0 border-b border-border bg-slate-50 text-[11px] font-semibold uppercase text-muted-foreground">
-                  <tr>
+                <thead className="sticky top-0 border-b border-slate-300 bg-slate-100 text-[11px] font-semibold uppercase text-slate-700">
+                  <tr className="divide-x divide-slate-200">
                     <th className="px-3 py-2">S.No</th>
                     <th className="px-3 py-2">File Number</th>
                     <th className="px-3 py-2">File Name</th>
                   </tr>
                 </thead>
-                <tbody className="divide-y divide-border">
+                <tbody className="divide-y divide-slate-200">
                   {rows.slice(0, 50).map((row, idx) => (
-                    <tr key={idx} className="hover:bg-slate-50/70">
+                    <tr key={idx} className="divide-x divide-slate-200 hover:bg-slate-50/70">
                       <td className="px-3 py-1.5 text-muted-foreground">
                         {row.sno || idx + 1}
                       </td>

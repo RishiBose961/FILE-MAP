@@ -10,6 +10,7 @@ import {
   FolderOpen,
   FolderTree,
   HardDrive,
+  Hash,
   Layers,
   LayoutGrid,
   LayoutTemplate,
@@ -63,10 +64,20 @@ import { ExcelImportModal } from './components/ExcelImportModal';
 import { OfficeBlueprint } from './components/OfficeBlueprint';
 import { SyncModal } from './components/SyncModal';
 import { BulkPlaceModal } from './components/BulkPlaceModal';
+import { PaginationBar } from './components/PaginationBar';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Card } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
+import { Switch } from '@/components/ui/switch';
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from '@/components/ui/table';
 import { cn } from '@/lib/utils';
 
 type ActiveTab = 'files' | 'map' | 'blueprint' | 'checked_out';
@@ -86,8 +97,15 @@ export function App() {
   const [activeTab, setActiveTab] = useState<ActiveTab>('files');
   const [viewMode, setViewMode] = useState<ViewMode>('table');
   const [searchQuery, setSearchQuery] = useState('');
+  const [fileNumberQuery, setFileNumberQuery] = useState('');
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(25);
   const [statusFilter, setStatusFilter] = useState<'all' | 'unplaced' | FileStatus>('all');
   const [categoryFilter, setCategoryFilter] = useState<string>('all');
+  const [sortBy, setSortBy] = useState<{
+    field: 'updatedAt' | 'sno' | 'fileCode' | 'title';
+    dir: 'asc' | 'desc';
+  }>({ field: 'updatedAt', dir: 'desc' });
   const [selectedLocationId, setSelectedLocationId] = useState<string | null>(null);
 
   const [excelModalOpen, setExcelModalOpen] = useState(false);
@@ -225,6 +243,7 @@ export function App() {
   }, [data.files]);
 
   const filteredFiles = useMemo(() => {
+    const numQ = fileNumberQuery.trim().toLowerCase();
     return data.files
       .filter((f) => {
         if (activeTab === 'checked_out' && f.status !== 'checked_out') return false;
@@ -239,10 +258,35 @@ export function App() {
           }
         }
         if (categoryFilter !== 'all' && f.category !== categoryFilter) return false;
+        if (numQ && !f.fileCode.toLowerCase().includes(numQ)) return false;
         return matchesFileQuery(f, searchQuery, locationMap);
       })
-      .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
-  }, [data.files, activeTab, statusFilter, categoryFilter, searchQuery, locationMap]);
+      .sort((a, b) => {
+        const dir = sortBy.dir === 'asc' ? 1 : -1;
+        if (sortBy.field === 'sno') {
+          const na = Number(a.sno);
+          const nb = Number(b.sno);
+          if (!Number.isNaN(na) && !Number.isNaN(nb)) return (na - nb) * dir;
+          return (a.sno ?? '').localeCompare(b.sno ?? '') * dir;
+        }
+        if (sortBy.field === 'fileCode') {
+          return a.fileCode.localeCompare(b.fileCode) * dir;
+        }
+        if (sortBy.field === 'title') {
+          return a.title.localeCompare(b.title) * dir;
+        }
+        return a.updatedAt.localeCompare(b.updatedAt) * dir;
+      });
+  }, [
+    data.files,
+    activeTab,
+    statusFilter,
+    categoryFilter,
+    fileNumberQuery,
+    searchQuery,
+    locationMap,
+    sortBy,
+  ]);
 
   const selectedLocation = selectedLocationId
     ? locationMap.get(selectedLocationId) ?? null
@@ -250,11 +294,32 @@ export function App() {
 
   const filesInSelectedLocation = useMemo(() => {
     if (!selectedLocationId) return [];
+    const numQ = fileNumberQuery.trim().toLowerCase();
     const ids = getDescendantLocationIds(selectedLocationId, data.locations);
     return data.files
       .filter((f) => f.locationId && ids.has(f.locationId))
+      .filter((f) => (numQ ? f.fileCode.toLowerCase().includes(numQ) : true))
       .filter((f) => matchesFileQuery(f, searchQuery, locationMap));
-  }, [selectedLocationId, data.locations, data.files, searchQuery, locationMap]);
+  }, [selectedLocationId, data.locations, data.files, fileNumberQuery, searchQuery, locationMap]);
+
+  // Reset to page 1 when filters/search/tab/location change
+  useEffect(() => {
+    setPage(1);
+  }, [activeTab, searchQuery, fileNumberQuery, statusFilter, categoryFilter, selectedLocationId]);
+
+  const paginatedFiles = useMemo(() => {
+    const totalPages = Math.max(1, Math.ceil(filteredFiles.length / pageSize));
+    const safePage = Math.min(Math.max(1, page), totalPages);
+    const start = (safePage - 1) * pageSize;
+    return filteredFiles.slice(start, start + pageSize);
+  }, [filteredFiles, page, pageSize]);
+
+  const paginatedLocationFiles = useMemo(() => {
+    const totalPages = Math.max(1, Math.ceil(filesInSelectedLocation.length / pageSize));
+    const safePage = Math.min(Math.max(1, page), totalPages);
+    const start = (safePage - 1) * pageSize;
+    return filesInSelectedLocation.slice(start, start + pageSize);
+  }, [filesInSelectedLocation, page, pageSize]);
 
   const handleSaveLocation = (loc: OfficeLocation) => {
     const exists = data.locations.some((l) => l.id === loc.id);
@@ -558,17 +623,17 @@ export function App() {
     const pathChain = getLocationPath(file.locationId, locationMap);
     if (pathChain.length === 0) {
       return (
-        <span className="text-xs text-muted-foreground">
+        <span className="whitespace-nowrap text-xs text-muted-foreground">
           Not placed yet
         </span>
       );
     }
 
     return (
-      <div className="flex flex-col gap-0.5">
-        <div className="flex flex-wrap items-center gap-1 text-xs font-semibold text-foreground">
+      <div className="flex flex-col gap-1">
+        <div className="inline-flex items-center gap-1 whitespace-nowrap text-xs font-semibold text-foreground">
           {pathChain.map((loc, idx) => (
-            <span key={loc.id} className="inline-flex items-center gap-1">
+            <span key={loc.id} className="inline-flex shrink-0 items-center gap-1">
               {idx > 0 && <span className="text-slate-400">›</span>}
               <button
                 type="button"
@@ -576,7 +641,7 @@ export function App() {
                   setSelectedLocationId(loc.id);
                   setActiveTab('map');
                 }}
-                className="inline-flex items-center gap-1.5 rounded px-1 py-0.5 transition-colors hover:bg-slate-200/80 hover:text-primary cursor-pointer"
+                className="inline-flex items-center gap-1.5 rounded border border-slate-200 bg-slate-50 px-1.5 py-0.5 transition-colors hover:border-primary/40 hover:bg-slate-100 hover:text-primary cursor-pointer"
               >
                 <span
                   className="h-2 w-2 shrink-0 rounded-full"
@@ -589,7 +654,7 @@ export function App() {
           ))}
         </div>
         {file.positionDetail && (
-          <span className="pl-1 text-[11.5px] text-slate-600">
+          <span className="text-[11.5px] text-slate-600">
             Spot: {file.positionDetail}
           </span>
         )}
@@ -597,123 +662,159 @@ export function App() {
     );
   };
 
+  const toggleSort = (field: 'sno' | 'fileCode' | 'title') => {
+    setSortBy((prev) =>
+      prev.field === field
+        ? { field, dir: prev.dir === 'asc' ? 'desc' : 'asc' }
+        : { field, dir: 'asc' }
+    );
+  };
+
   const renderFileTable = (list: OfficeFile[]) => (
-    <Card className="overflow-hidden">
-      <div className="overflow-x-auto">
-        <table className="w-full border-collapse text-left text-sm">
-          <thead>
-            <tr className="border-b border-border bg-slate-50/80 text-[11.5px] font-semibold uppercase tracking-wider text-muted-foreground">
-              <th className="px-4 py-3">S.No</th>
-              <th className="px-4 py-3">File Number</th>
-              <th className="px-4 py-3">File Name</th>
-              
-              <th className="px-4 py-3">Stored On</th>
-              <th className="px-4 py-3">Status</th>
-              <th className="px-4 py-3 text-right">Actions</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-border">
-            {list.map((file, idx) => {
-              const isCheckedOut = file.status === 'checked_out';
-              const isArchived = file.status === 'archived';
+    <Card className="overflow-hidden border-slate-300">
+      <Table>
+        <TableHeader>
+          <TableRow>
+            <TableHead>
+              <button
+                type="button"
+                onClick={() => toggleSort('sno')}
+                className="inline-flex items-center gap-1 hover:text-foreground cursor-pointer"
+              >
+                S.No {sortBy.field === 'sno' ? (sortBy.dir === 'asc' ? '↑' : '↓') : ''}
+              </button>
+            </TableHead>
+            <TableHead>
+              <button
+                type="button"
+                onClick={() => toggleSort('fileCode')}
+                className="inline-flex items-center gap-1 hover:text-foreground cursor-pointer"
+              >
+                File Number{' '}
+                {sortBy.field === 'fileCode' ? (sortBy.dir === 'asc' ? '↑' : '↓') : ''}
+              </button>
+            </TableHead>
+            <TableHead>
+              <button
+                type="button"
+                onClick={() => toggleSort('title')}
+                className="inline-flex items-center gap-1 hover:text-foreground cursor-pointer"
+              >
+                File Name {sortBy.field === 'title' ? (sortBy.dir === 'asc' ? '↑' : '↓') : ''}
+              </button>
+            </TableHead>
+            <TableHead>Stored On</TableHead>
+            <TableHead>Status</TableHead>
+            <TableHead className="text-right">Actions</TableHead>
+          </TableRow>
+        </TableHeader>
+        <TableBody>
+          {list.map((file, idx) => {
+            const isCheckedOut = file.status === 'checked_out';
+            const isArchived = file.status === 'archived';
 
-              return (
-                <tr
-                  key={file.id}
-                  className={cn(
-                    'transition-colors hover:bg-slate-50/70',
-                    isCheckedOut && 'bg-amber-50/30'
+            return (
+              <TableRow key={file.id} className={cn(isCheckedOut && 'bg-amber-50/40')}>
+                <TableCell className="whitespace-nowrap text-xs font-medium text-muted-foreground">
+                  {file.sno || idx + 1}
+                </TableCell>
+
+                <TableCell className="whitespace-nowrap">
+                  {file.fileCode ? (
+                    <span className="inline-block rounded-md bg-primary/10 px-2 py-0.5 text-xs font-bold tracking-wide text-primary">
+                      {file.fileCode}
+                    </span>
+                  ) : (
+                    <span className="text-xs text-slate-400">—</span>
                   )}
-                >
-                  <td className="px-4 py-3 align-top whitespace-nowrap text-xs font-medium text-muted-foreground">
-                    {file.sno || idx + 1}
-                  </td>
+                </TableCell>
 
-                  <td className="px-4 py-3 align-top whitespace-nowrap">
-                    {file.fileCode ? (
-                      <span className="inline-block rounded-md bg-primary/10 px-2 py-0.5 text-xs font-bold tracking-wide text-primary">
-                        {file.fileCode}
-                      </span>
-                    ) : (
-                      <span className="text-xs text-slate-400">—</span>
-                    )}
-                  </td>
+                <TableCell>
+                  <div className="font-semibold text-foreground">{file.title}</div>
+                  <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
+                    <span>{file.category}</span>
+                    {file.notes && <span>• {file.notes}</span>}
+                    {file.tags.map((tag) => (
+                      <button
+                        key={tag}
+                        type="button"
+                        onClick={() => setSearchQuery(tag)}
+                        className="rounded bg-secondary px-1.5 py-0.5 text-[10px] font-medium text-slate-600 hover:bg-slate-200 cursor-pointer"
+                      >
+                        #{tag}
+                      </button>
+                    ))}
+                  </div>
+                </TableCell>
 
-                  <td className="px-4 py-3 align-top">
-                    <div className="font-semibold text-foreground">{file.title}</div>
-                    <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground">
-                      {/* <span>{file.category}</span>
-                      {file.notes && <span>• {file.notes}</span>} */}
-                    </div>
-                  </td>
+                <TableCell className="whitespace-nowrap">
+                  {renderStoredOnPath(file)}
+                </TableCell>
 
-                  <td className="px-4 py-3 align-top">{renderStoredOnPath(file)}</td>
+                <TableCell className="whitespace-nowrap">
+                  <Badge
+                    variant={
+                      isCheckedOut ? 'warning' : isArchived ? 'muted' : 'success'
+                    }
+                  >
+                    {isCheckedOut
+                      ? `With ${file.checkedOutTo || 'Someone'}`
+                      : isArchived
+                      ? 'Archived'
+                      : 'In Place'}
+                  </Badge>
+                </TableCell>
 
-                  <td className="px-4 py-3 align-top whitespace-nowrap">
-                    <Badge
-                      variant={
-                        isCheckedOut ? 'warning' : isArchived ? 'muted' : 'success'
-                      }
-                    >
-                      {isCheckedOut
-                        ? `With ${file.checkedOutTo || 'Someone'}`
-                        : isArchived
-                        ? 'Archived'
-                        : 'In Place'}
-                    </Badge>
-                  </td>
-
-                  <td className="px-4 py-3 align-top text-right whitespace-nowrap">
-                    <div className="inline-flex items-center gap-1.5">
-                      {isCheckedOut ? (
-                        <Button
-                          type="button"
-                          size="xs"
-                          variant="outline"
-                          onClick={() => handleReturnFile(file)}
-                          className="border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100"
-                        >
-                          <RotateCcw size={12} />
-                          Put Back
-                        </Button>
-                      ) : (
-                        <Button
-                          type="button"
-                          size="xs"
-                          variant="outline"
-                          onClick={() => setCheckoutFile(file)}
-                        >
-                          <LogOut size={12} />
-                          Take Out
-                        </Button>
-                      )}
+                <TableCell className="text-right whitespace-nowrap">
+                  <div className="inline-flex items-center gap-1.5">
+                    {isCheckedOut ? (
                       <Button
                         type="button"
                         size="xs"
                         variant="outline"
-                        onClick={() => setFileModal({ open: true, existing: file })}
+                        onClick={() => handleReturnFile(file)}
+                        className="border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100"
                       >
-                        <Edit2 size={12} />
-                        Edit
+                        <RotateCcw size={12} />
+                        Put Back
                       </Button>
+                    ) : (
                       <Button
                         type="button"
                         size="xs"
-                        variant="ghost"
-                        onClick={() => handleDeleteFile(file)}
-                        title="Delete file"
-                        className="text-slate-400 hover:bg-red-50 hover:text-destructive"
+                        variant="outline"
+                        onClick={() => setCheckoutFile(file)}
                       >
-                        <Trash2 size={12} />
+                        <LogOut size={12} />
+                        Take Out
                       </Button>
-                    </div>
-                  </td>
-                </tr>
-              );
-            })}
-          </tbody>
-        </table>
-      </div>
+                    )}
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="outline"
+                      onClick={() => setFileModal({ open: true, existing: file })}
+                    >
+                      <Edit2 size={12} />
+                      Edit
+                    </Button>
+                    <Button
+                      type="button"
+                      size="xs"
+                      variant="ghost"
+                      onClick={() => handleDeleteFile(file)}
+                      title="Delete file"
+                      className="text-slate-400 hover:bg-red-50 hover:text-destructive"
+                    >
+                      <Trash2 size={12} />
+                    </Button>
+                  </div>
+                </TableCell>
+              </TableRow>
+            );
+          })}
+        </TableBody>
+      </Table>
     </Card>
   );
 
@@ -731,11 +832,18 @@ export function App() {
       >
         <div className="flex items-start justify-between gap-3">
           <div className="flex min-w-0 flex-col gap-1">
-            {file.fileCode && (
-              <span className="self-start rounded-md bg-primary/10 px-2 py-0.5 text-[11px] font-bold tracking-wide text-primary">
-                {file.fileCode}
-              </span>
-            )}
+            <div className="flex items-center gap-1.5">
+              {file.sno && (
+                <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10.5px] font-semibold text-slate-600">
+                  #{file.sno}
+                </span>
+              )}
+              {file.fileCode && (
+                <span className="rounded-md bg-primary/10 px-2 py-0.5 text-[11px] font-bold tracking-wide text-primary">
+                  {file.fileCode}
+                </span>
+              )}
+            </div>
             <h3 className="text-[15px] font-semibold leading-snug text-foreground wrap-break-word">
               {file.title}
             </h3>
@@ -1056,51 +1164,20 @@ export function App() {
                 />
                 Start on Boot
               </span>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={appSettings.autoStartOnBoot}
-                onClick={handleToggleAutoStart}
-                className={cn(
-                  'inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[10.5px] font-bold transition-colors cursor-pointer',
-                  appSettings.autoStartOnBoot
-                    ? 'bg-primary text-white'
-                    : 'bg-slate-200 text-slate-600'
-                )}
-              >
-                <span
-                  className={cn(
-                    'h-2 w-2 rounded-full',
-                    appSettings.autoStartOnBoot ? 'bg-white' : 'bg-slate-400'
-                  )}
-                />
-                {appSettings.autoStartOnBoot ? 'ON' : 'OFF'}
-              </button>
+              <Switch
+                checked={appSettings.autoStartOnBoot}
+                onCheckedChange={handleToggleAutoStart}
+              />
             </div>
             <div className="flex items-center justify-between gap-2">
               <span className="text-[11px] text-muted-foreground">
                 Keep in Tray on Close
               </span>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={appSettings.runInBackground}
-                onClick={handleToggleBackground}
-                className={cn(
-                  'inline-flex items-center gap-1.5 rounded-full px-2 py-0.5 text-[10.5px] font-bold transition-colors cursor-pointer',
-                  appSettings.runInBackground
-                    ? 'bg-emerald-600 text-white'
-                    : 'bg-slate-200 text-slate-600'
-                )}
-              >
-                <span
-                  className={cn(
-                    'h-2 w-2 rounded-full',
-                    appSettings.runInBackground ? 'bg-white' : 'bg-slate-400'
-                  )}
-                />
-                {appSettings.runInBackground ? 'ON' : 'OFF'}
-              </button>
+              <Switch
+                checked={appSettings.runInBackground}
+                onCheckedChange={handleToggleBackground}
+                activeClassName="bg-emerald-600"
+              />
             </div>
           </div>
 
@@ -1181,27 +1258,53 @@ export function App() {
 
       {/* Main Content */}
       <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
-        <header className="flex items-center justify-between gap-4 border-b border-border bg-card px-6 py-3.5">
-          <div className="relative flex max-w-xl flex-1 items-center">
-            <Search
-              size={16}
-              className="pointer-events-none absolute left-3 text-muted-foreground"
-            />
-            <Input
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Search file name, file number (FIN-014), or where it is stored..."
-              className="bg-slate-50 pl-9 pr-16 focus-visible:bg-card"
-            />
-            {searchQuery && (
-              <button
-                type="button"
-                onClick={() => setSearchQuery('')}
-                className="absolute right-2 rounded bg-slate-200 px-2 py-0.5 text-[11px] font-medium text-slate-600 hover:bg-slate-300 cursor-pointer"
-              >
-                Clear
-              </button>
-            )}
+        <header className="flex flex-wrap items-center justify-between gap-3 border-b border-border bg-card px-6 py-3.5">
+          <div className="flex flex-1 flex-wrap items-center gap-2.5">
+            {/* Separate File Number Search */}
+            <div className="relative flex w-52 items-center">
+              <Hash
+                size={15}
+                className="pointer-events-none absolute left-3 text-primary"
+              />
+              <Input
+                value={fileNumberQuery}
+                onChange={(e) => setFileNumberQuery(e.target.value)}
+                placeholder="File Number (FIN-014)"
+                className="bg-slate-50 pl-8 pr-12 focus-visible:bg-card"
+              />
+              {fileNumberQuery && (
+                <button
+                  type="button"
+                  onClick={() => setFileNumberQuery('')}
+                  className="absolute right-2 rounded bg-slate-200 px-1.5 py-0.5 text-[10.5px] font-medium text-slate-600 hover:bg-slate-300 cursor-pointer"
+                >
+                  Clear
+                </button>
+              )}
+            </div>
+
+            {/* General Search (File Name, Stored On, Person, Tag) */}
+            <div className="relative flex min-w-60 max-w-md flex-1 items-center">
+              <Search
+                size={16}
+                className="pointer-events-none absolute left-3 text-muted-foreground"
+              />
+              <Input
+                value={searchQuery}
+                onChange={(e) => setSearchQuery(e.target.value)}
+                placeholder="Search file name, stored on, person, or #tag..."
+                className="bg-slate-50 pl-9 pr-14 focus-visible:bg-card"
+              />
+              {searchQuery && (
+                <button
+                  type="button"
+                  onClick={() => setSearchQuery('')}
+                  className="absolute right-2 rounded bg-slate-200 px-1.5 py-0.5 text-[10.5px] font-medium text-slate-600 hover:bg-slate-300 cursor-pointer"
+                >
+                  Clear
+                </button>
+              )}
+            </div>
           </div>
 
           <div className="flex items-center gap-2">
@@ -1282,6 +1385,7 @@ export function App() {
                 <p className="text-xs text-muted-foreground">
                   {filteredFiles.length}{' '}
                   {filteredFiles.length === 1 ? 'file' : 'files'} shown
+                  {fileNumberQuery ? ` with number "${fileNumberQuery}"` : ''}
                   {searchQuery ? ` matching "${searchQuery}"` : ''}
                 </p>
               </div>
@@ -1417,12 +1521,13 @@ export function App() {
                 <p className="text-sm text-muted-foreground">
                   No files match your search or filter.
                 </p>
-                {searchQuery && (
+                {(searchQuery || fileNumberQuery) && (
                   <Button
                     variant="outline"
                     size="sm"
                     onClick={() => {
                       setSearchQuery('');
+                      setFileNumberQuery('');
                       setStatusFilter('all');
                       setCategoryFilter('all');
                     }}
@@ -1431,12 +1536,23 @@ export function App() {
                   </Button>
                 )}
               </Card>
-            ) : viewMode === 'table' ? (
-              renderFileTable(filteredFiles)
             ) : (
-              <div className="grid grid-cols-[repeat(auto-fill,minmax(350px,1fr))] gap-3.5">
-                {filteredFiles.map(renderFileCard)}
-              </div>
+              <>
+                {viewMode === 'table' ? (
+                  renderFileTable(paginatedFiles)
+                ) : (
+                  <div className="grid grid-cols-[repeat(auto-fill,minmax(350px,1fr))] gap-3.5">
+                    {paginatedFiles.map(renderFileCard)}
+                  </div>
+                )}
+                <PaginationBar
+                  totalItems={filteredFiles.length}
+                  page={page}
+                  pageSize={pageSize}
+                  onPageChange={setPage}
+                  onPageSizeChange={setPageSize}
+                />
+              </>
             )}
           </section>
         ) : (
@@ -1565,7 +1681,16 @@ export function App() {
                         </Button>
                       </Card>
                     ) : (
-                      renderFileTable(filesInSelectedLocation)
+                      <>
+                        {renderFileTable(paginatedLocationFiles)}
+                        <PaginationBar
+                          totalItems={filesInSelectedLocation.length}
+                          page={page}
+                          pageSize={pageSize}
+                          onPageChange={setPage}
+                          onPageSizeChange={setPageSize}
+                        />
+                      </>
                     )}
                   </div>
                 </>

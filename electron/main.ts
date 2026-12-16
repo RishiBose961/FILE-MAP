@@ -338,6 +338,9 @@ function updateTrayMenu() {
     if (!win) {
       createWindow(false)
     } else {
+      if (!win.isMaximized()) {
+        win.maximize()
+      }
       win.show()
       win.focus()
     }
@@ -379,6 +382,9 @@ function createTray() {
     if (!win) {
       createWindow(false)
     } else {
+      if (!win.isMaximized()) {
+        win.maximize()
+      }
       win.show()
       win.focus()
     }
@@ -396,7 +402,9 @@ function createWindow(startHidden = false) {
     height: 800,
     minWidth: 940,
     minHeight: 620,
-    show: !startHidden,
+    frame: true,
+    fullscreen: false,
+    show: false,
     backgroundColor: '#f8fafc',
     icon: path.join(process.env.VITE_PUBLIC, 'logomain.png'),
     webPreferences: {
@@ -405,6 +413,13 @@ function createWindow(startHidden = false) {
   })
 
   win.setMenuBarVisibility(false)
+
+  win.once('ready-to-show', () => {
+    if (!startHidden) {
+      win?.maximize()
+      win?.show()
+    }
+  })
 
   win.on('close', (e) => {
     if (!isQuitting && appSettings.runInBackground) {
