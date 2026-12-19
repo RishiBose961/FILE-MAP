@@ -40,6 +40,10 @@ export interface OfficeFile {
   fileCode: string;
   category: string;
   locationId: string | null;
+  roomId?: string | null;
+  roomName?: string;
+  locationName?: string;
+  locationPath?: string;
   positionDetail: string;
   status: FileStatus;
   checkedOutTo: string;
@@ -105,13 +109,30 @@ export interface AppSettings {
   runInBackground: boolean;
 }
 
+export interface BackupItem {
+  id: string;
+  name: string;
+  sourcePath: string;
+  kind: 'file' | 'folder';
+  backedUp: boolean;
+  lastBackedUpAt: string | null;
+  backupTargetPath: string | null;
+  lastError: string | null;
+}
+
+export interface BackupData {
+  destinationPath: string;
+  items: BackupItem[];
+}
+
 export type SyncOperation =
   | { id: string; timestamp: string; type: 'upsert_file'; file: OfficeFile }
   | { id: string; timestamp: string; type: 'delete_file'; fileId: string }
   | { id: string; timestamp: string; type: 'upsert_location'; location: OfficeLocation }
   | { id: string; timestamp: string; type: 'delete_location'; locationId: string }
   | { id: string; timestamp: string; type: 'replace_files'; files: OfficeFile[] }
-  | { id: string; timestamp: string; type: 'replace_blueprint'; locations: OfficeLocation[] };
+  | { id: string; timestamp: string; type: 'replace_blueprint'; locations: OfficeLocation[] }
+  | { id: string; timestamp: string; type: 'replace_backup'; backup: BackupData };
 
 export interface SyncStatus {
   role: SyncRole;
@@ -143,6 +164,15 @@ export interface FileMapApi {
   syncNow: () => Promise<{ ok: boolean; syncedCount: number; error?: string; data?: FileMapData }>;
   onDataUpdated: (cb: (data: FileMapData) => void) => () => void;
   onSyncStatusChanged: (cb: (status: SyncStatus) => void) => () => void;
+  loadBackupData: () => Promise<BackupData>;
+  selectBackupDestination: () => Promise<BackupData>;
+  addBackupFiles: () => Promise<BackupData>;
+  addBackupFolders: () => Promise<BackupData>;
+  removeBackupItem: (id: string) => Promise<BackupData>;
+  runBackupItem: (id: string) => Promise<{ data: BackupData; ok: boolean; error?: string }>;
+  runBackupAll: () => Promise<{ data: BackupData; successCount: number; failCount: number }>;
+  openBackupDestination: () => Promise<void>;
+  onBackupUpdated: (cb: (backup: BackupData) => void) => () => void;
 }
 
 declare global {

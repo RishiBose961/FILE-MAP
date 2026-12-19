@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  ArrowDown,
+  ArrowUp,
   // ArrowLeftRight,
   CheckCircle2,
   Database,
@@ -10,7 +12,9 @@ import {
   FolderOpen,
   FolderTree,
   HardDrive,
+  HardDriveUpload,
   Hash,
+  Home,
   Layers,
   LayoutGrid,
   LayoutTemplate,
@@ -23,6 +27,7 @@ import {
   RotateCcw,
   Search,
   Server,
+  SlidersHorizontal,
   Sparkles,
   Trash2,
   Upload,
@@ -47,6 +52,7 @@ import type {
 import {
   buildLocationMap,
   createSampleData,
+  enrichFileWithLocation,
   formatBytes,
   formatShortDate,
   generateId,
@@ -65,11 +71,19 @@ import { OfficeBlueprint } from './components/OfficeBlueprint';
 import { SyncModal } from './components/SyncModal';
 import { BulkPlaceModal } from './components/BulkPlaceModal';
 import { PaginationBar } from './components/PaginationBar';
+import { BackupPage } from './components/BackupPage';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Card } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
 import { Switch } from '@/components/ui/switch';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
 import {
   Table,
   TableBody,
@@ -80,8 +94,40 @@ import {
 } from '@/components/ui/table';
 import { cn } from '@/lib/utils';
 
-type ActiveTab = 'files' | 'map' | 'blueprint' | 'checked_out';
+type ActiveTab = 'home' | 'files' | 'map' | 'blueprint' | 'checked_out' | 'backup';
 type ViewMode = 'table' | 'cards';
+
+type HomeButtonId =
+  | 'files'
+  | 'blueprint'
+  | 'map'
+  | 'checked_out'
+  | 'backup'
+  | 'add_file'
+  | 'add_place'
+  | 'bulk_place'
+  | 'upload_excel'
+  | 'sync_setup'
+  | 'bson_folder';
+
+interface HomeButtonPref {
+  id: HomeButtonId;
+  visible: boolean;
+}
+
+const DEFAULT_HOME_BUTTONS: HomeButtonPref[] = [
+  { id: 'files', visible: true },
+  { id: 'blueprint', visible: true },
+  { id: 'map', visible: true },
+  { id: 'checked_out', visible: true },
+  { id: 'backup', visible: true },
+  { id: 'add_file', visible: true },
+  { id: 'add_place', visible: true },
+  { id: 'bulk_place', visible: true },
+  { id: 'upload_excel', visible: true },
+  { id: 'sync_setup', visible: true },
+  { id: 'bson_folder', visible: true },
+];
 
 export function App() {
   const [data, setData] = useState<FileMapData>({
@@ -94,10 +140,35 @@ export function App() {
   const [loading, setLoading] = useState(true);
   const [toast, setToast] = useState<string | null>(null);
 
-  const [activeTab, setActiveTab] = useState<ActiveTab>('files');
+  const [activeTab, setActiveTab] = useState<ActiveTab>('home');
   const [viewMode, setViewMode] = useState<ViewMode>('table');
   const [searchQuery, setSearchQuery] = useState('');
+  const [searchBy, setSearchBy] = useState<'all' | 'fileCode' | 'title' | 'location' | 'person'>(() => {
+    try {
+      const saved = localStorage.getItem('filemap:searchBy');
+      if (
+        saved === 'all' ||
+        saved === 'fileCode' ||
+        saved === 'title' ||
+        saved === 'location' ||
+        saved === 'person'
+      ) {
+        return saved;
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return 'all';
+  });
   const [fileNumberQuery, setFileNumberQuery] = useState('');
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('filemap:searchBy', searchBy);
+    } catch {
+      // ignore storage errors
+    }
+  }, [searchBy]);
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(25);
   const [statusFilter, setStatusFilter] = useState<'all' | 'unplaced' | FileStatus>('all');
@@ -111,6 +182,33 @@ export function App() {
   const [excelModalOpen, setExcelModalOpen] = useState(false);
   const [bulkPlaceOpen, setBulkPlaceOpen] = useState(false);
   const [syncModalOpen, setSyncModalOpen] = useState(false);
+  const [customizeHomeOpen, setCustomizeHomeOpen] = useState(false);
+  const [homeButtons, setHomeButtons] = useState<HomeButtonPref[]>(() => {
+    try {
+      const saved = localStorage.getItem('filemap:homeButtons');
+      if (saved) {
+        const parsed = JSON.parse(saved) as HomeButtonPref[];
+        if (Array.isArray(parsed) && parsed.length > 0) {
+          const validIds = new Set(DEFAULT_HOME_BUTTONS.map((b) => b.id));
+          const filtered = parsed.filter((b) => validIds.has(b.id));
+          const seen = new Set(filtered.map((b) => b.id));
+          const missing = DEFAULT_HOME_BUTTONS.filter((b) => !seen.has(b.id));
+          return [...filtered, ...missing];
+        }
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return DEFAULT_HOME_BUTTONS;
+  });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('filemap:homeButtons', JSON.stringify(homeButtons));
+    } catch {
+      // ignore storage errors
+    }
+  }, [homeButtons]);
   const [syncStatus, setSyncStatus] = useState<SyncStatus>({
     role: 'standalone',
     adminIp: '',
@@ -242,6 +340,31 @@ export function App() {
     );
   }, [data.files]);
 
+  const matchesSelectedField = useCallback(
+    (file: OfficeFile, q: string) => {
+      const trimmed = q.trim().toLowerCase();
+      if (!trimmed) return true;
+      if (searchBy === 'fileCode') {
+        return file.fileCode.toLowerCase().includes(trimmed);
+      }
+      if (searchBy === 'title') {
+        return file.title.toLowerCase().includes(trimmed);
+      }
+      if (searchBy === 'location') {
+        const breadcrumb = getLocationBreadcrumb(file.locationId, locationMap).toLowerCase();
+        const stored = [breadcrumb, file.locationPath ?? '', file.roomName ?? '', file.positionDetail]
+          .join(' ')
+          .toLowerCase();
+        return stored.includes(trimmed);
+      }
+      if (searchBy === 'person') {
+        return file.checkedOutTo.toLowerCase().includes(trimmed);
+      }
+      return matchesFileQuery(file, q, locationMap);
+    },
+    [searchBy, locationMap]
+  );
+
   const filteredFiles = useMemo(() => {
     const numQ = fileNumberQuery.trim().toLowerCase();
     return data.files
@@ -259,7 +382,7 @@ export function App() {
         }
         if (categoryFilter !== 'all' && f.category !== categoryFilter) return false;
         if (numQ && !f.fileCode.toLowerCase().includes(numQ)) return false;
-        return matchesFileQuery(f, searchQuery, locationMap);
+        return matchesSelectedField(f, searchQuery);
       })
       .sort((a, b) => {
         const dir = sortBy.dir === 'asc' ? 1 : -1;
@@ -284,7 +407,7 @@ export function App() {
     categoryFilter,
     fileNumberQuery,
     searchQuery,
-    locationMap,
+    matchesSelectedField,
     sortBy,
   ]);
 
@@ -321,7 +444,7 @@ export function App() {
     return filesInSelectedLocation.slice(start, start + pageSize);
   }, [filesInSelectedLocation, page, pageSize]);
 
-  const handleSaveLocation = (loc: OfficeLocation) => {
+  const handleSaveLocation = async (loc: OfficeLocation) => {
     const exists = data.locations.some((l) => l.id === loc.id);
     const locations = exists
       ? data.locations.map((l) => (l.id === loc.id ? loc : l))
@@ -329,10 +452,24 @@ export function App() {
 
     setLocationModal({ open: false });
     setSelectedLocationId(loc.id);
-    persistBlueprint(
+    await persistBlueprint(
       locations,
       exists ? 'Saved to blueprint.bson' : 'Added to blueprint.bson'
     );
+
+    if (exists && data.files.length > 0) {
+      const nextMap = buildLocationMap(locations);
+      const refreshedFiles = data.files.map((f) => enrichFileWithLocation(f, nextMap));
+      const anyChanged = refreshedFiles.some(
+        (f, i) =>
+          f.locationPath !== data.files[i].locationPath ||
+          f.roomName !== data.files[i].roomName ||
+          f.roomId !== data.files[i].roomId
+      );
+      if (anyChanged) {
+        await persistFiles(refreshedFiles);
+      }
+    }
   };
 
   const handleUpdateLocationRect = useCallback(
@@ -392,10 +529,11 @@ export function App() {
   };
 
   const handleSaveFile = (file: OfficeFile) => {
-    const exists = data.files.some((f) => f.id === file.id);
+    const enriched = enrichFileWithLocation(file, locationMap);
+    const exists = data.files.some((f) => f.id === enriched.id);
     const files = exists
-      ? data.files.map((f) => (f.id === file.id ? file : f))
-      : [file, ...data.files];
+      ? data.files.map((f) => (f.id === enriched.id ? enriched : f))
+      : [enriched, ...data.files];
 
     setFileModal({ open: false });
     persistFiles(files, exists ? 'Saved to files.bson' : 'Added to files.bson');
@@ -547,12 +685,15 @@ export function App() {
     const now = new Date().toISOString();
     const updatedFiles = data.files.map((f) => {
       if (!matchedFileIds.has(f.id)) return f;
-      return {
-        ...f,
-        locationId,
-        positionDetail: positionDetail || f.positionDetail,
-        updatedAt: now,
-      };
+      return enrichFileWithLocation(
+        {
+          ...f,
+          locationId,
+          positionDetail: positionDetail || f.positionDetail,
+          updatedAt: now,
+        },
+        locationMap
+      );
     });
     setBulkPlaceOpen(false);
     persistFiles(
@@ -595,22 +736,27 @@ export function App() {
         )
       : rows;
 
-    const newFiles: OfficeFile[] = filteredRows.map((row) => ({
-      id: generateId('file'),
-      sno: row.sno || undefined,
-      title: row.title,
-      fileCode: row.fileCode,
-      category,
-      locationId,
-      positionDetail: '',
-      status: 'stored',
-      checkedOutTo: '',
-      checkedOutAt: null,
-      tags: [],
-      notes: '',
-      createdAt: now,
-      updatedAt: now,
-    }));
+    const newFiles: OfficeFile[] = filteredRows.map((row) =>
+      enrichFileWithLocation(
+        {
+          id: generateId('file'),
+          sno: row.sno || undefined,
+          title: row.title,
+          fileCode: row.fileCode,
+          category,
+          locationId,
+          positionDetail: '',
+          status: 'stored',
+          checkedOutTo: '',
+          checkedOutAt: null,
+          tags: [],
+          notes: '',
+          createdAt: now,
+          updatedAt: now,
+        },
+        locationMap
+      )
+    );
 
     setExcelModalOpen(false);
     persistFiles(
@@ -622,6 +768,20 @@ export function App() {
   const renderStoredOnPath = (file: OfficeFile) => {
     const pathChain = getLocationPath(file.locationId, locationMap);
     if (pathChain.length === 0) {
+      if (file.locationPath) {
+        return (
+          <div className="flex flex-col gap-1">
+            <span className="inline-flex items-center whitespace-nowrap rounded border border-slate-200 bg-slate-50 px-2 py-0.5 text-xs font-semibold text-foreground">
+              {file.locationPath}
+            </span>
+            {file.positionDetail && (
+              <span className="text-[11.5px] text-slate-600">
+                Spot: {file.positionDetail}
+              </span>
+            )}
+          </div>
+        );
+      }
       return (
         <span className="whitespace-nowrap text-xs text-muted-foreground">
           Not placed yet
@@ -950,6 +1110,17 @@ export function App() {
     );
   };
 
+  const hasHomeQuery = Boolean(fileNumberQuery.trim() || searchQuery.trim());
+
+  const homeQuickResults = useMemo(() => {
+    if (!hasHomeQuery) return [];
+    const numQ = fileNumberQuery.trim().toLowerCase();
+    return data.files
+      .filter((f) => (numQ ? f.fileCode.toLowerCase().includes(numQ) : true))
+      .filter((f) => matchesSelectedField(f, searchQuery))
+      .slice(0, 6);
+  }, [hasHomeQuery, data.files, fileNumberQuery, searchQuery, matchesSelectedField]);
+
   if (loading) {
     return (
       <div className="flex h-full flex-col items-center justify-center gap-3 text-muted-foreground">
@@ -959,11 +1130,355 @@ export function App() {
     );
   }
 
+  const homeButtonConfig: Record<
+    HomeButtonId,
+    {
+      label: string;
+      subtitle: string;
+      icon: React.ReactNode;
+      iconBg: string;
+      onClick: () => void;
+    }
+  > = {
+    files: {
+      label: 'All Files',
+      subtitle: `${stats.totalFiles} files`,
+      icon: <FileText size={19} />,
+      iconBg: 'bg-primary/10 text-primary',
+      onClick: () => setActiveTab('files'),
+    },
+    blueprint: {
+      label: 'Blueprint',
+      subtitle: 'Floor plan',
+      icon: <LayoutTemplate size={19} />,
+      iconBg: 'bg-sky-100 text-sky-700',
+      onClick: () => setActiveTab('blueprint'),
+    },
+    map: {
+      label: 'Office Places',
+      subtitle: `${stats.totalLocations} places`,
+      icon: <FolderTree size={19} />,
+      iconBg: 'bg-violet-100 text-violet-700',
+      onClick: () => setActiveTab('map'),
+    },
+    checked_out: {
+      label: 'Taken Out',
+      subtitle: `${stats.checkedOut} out`,
+      icon: <UserCheck size={19} />,
+      iconBg: 'bg-amber-100 text-amber-700',
+      onClick: () => setActiveTab('checked_out'),
+    },
+    backup: {
+      label: 'Backup',
+      subtitle: 'Files & folders',
+      icon: <HardDriveUpload size={19} />,
+      iconBg: 'bg-teal-100 text-teal-700',
+      onClick: () => setActiveTab('backup'),
+    },
+    add_file: {
+      label: 'Add File',
+      subtitle: 'New record',
+      icon: <Plus size={19} />,
+      iconBg: 'bg-emerald-100 text-emerald-700',
+      onClick: () => setFileModal({ open: true, defaultLocationId: null }),
+    },
+    add_place: {
+      label: 'Add Place',
+      subtitle: 'Room / Rack',
+      icon: <MapPin size={19} />,
+      iconBg: 'bg-indigo-100 text-indigo-700',
+      onClick: () => setLocationModal({ open: true }),
+    },
+    bulk_place: {
+      label: 'Bulk Place',
+      subtitle: 'By File Nos',
+      icon: <Layers size={19} />,
+      iconBg: 'bg-purple-100 text-purple-700',
+      onClick: () => setBulkPlaceOpen(true),
+    },
+    upload_excel: {
+      label: 'Upload Excel',
+      subtitle: 'CSV / XLSX',
+      icon: <FileSpreadsheet size={19} />,
+      iconBg: 'bg-green-100 text-green-700',
+      onClick: handleUploadExcel,
+    },
+    sync_setup: {
+      label: 'Sync Setup',
+      subtitle: 'Admin / Emp',
+      icon: <Wifi size={19} />,
+      iconBg: 'bg-slate-200 text-slate-700',
+      onClick: () => setSyncModalOpen(true),
+    },
+    bson_folder: {
+      label: 'BSON Folder',
+      subtitle: 'Backup data',
+      icon: <FolderOpen size={19} />,
+      iconBg: 'bg-orange-100 text-orange-700',
+      onClick: () => window.fileMapApi.openDataFolder(),
+    },
+  };
+
+  const toggleHomeButton = (id: HomeButtonId) => {
+    setHomeButtons((prev) =>
+      prev.map((b) => (b.id === id ? { ...b, visible: !b.visible } : b))
+    );
+  };
+
+  const moveHomeButton = (index: number, direction: -1 | 1) => {
+    setHomeButtons((prev) => {
+      const target = index + direction;
+      if (target < 0 || target >= prev.length) return prev;
+      const next = [...prev];
+      const [item] = next.splice(index, 1);
+      next.splice(target, 0, item);
+      return next;
+    });
+  };
+
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-background text-foreground">
+      {activeTab === 'home' ? (
+        <div className="flex h-full w-full flex-col bg-linear-to-b from-white via-slate-50/60 to-slate-100/70">
+          {/* Top-right subtle status bar */}
+          <header className="flex items-center justify-end gap-2 px-6 py-4">
+            <button
+              type="button"
+              onClick={() => setSyncModalOpen(true)}
+              className="inline-flex items-center gap-1.5 rounded-full border border-border bg-card px-3 py-1.5 text-xs font-medium text-slate-700 shadow-xs transition-colors hover:bg-secondary cursor-pointer"
+            >
+              {syncStatus.role === 'admin' ? (
+                <Server size={13} className="text-emerald-600" />
+              ) : syncStatus.role === 'employee' && !syncStatus.adminOnline ? (
+                <WifiOff size={13} className="text-amber-600" />
+              ) : (
+                <Wifi size={13} className="text-primary" />
+              )}
+              {syncStatus.role === 'admin'
+                ? `Admin: ${syncStatus.localIps[0] ?? 'localhost'}:${syncStatus.port}`
+                : syncStatus.role === 'employee'
+                ? syncStatus.adminOnline
+                  ? 'Admin Online'
+                  : `Offline (${syncStatus.pendingCount} queued)`
+                : 'Local Mode'}
+            </button>
+          </header>
+
+          {/* Centered Google-style search hero */}
+          <main className="flex flex-1 flex-col items-center justify-center overflow-y-auto px-6 pb-16">
+            <div className="flex w-full max-w-3xl flex-col items-center">
+              {/* Logo & Title */}
+              <div className="mb-8 flex flex-col items-center gap-2.5 text-center">
+                <div className="flex h-16 w-16 items-center justify-center rounded-2xl bg-primary text-primary-foreground shadow-md">
+                  <MapPin size={32} />
+                </div>
+                <h1 className="text-5xl font-extrabold tracking-tight text-foreground">
+                  File<span className="text-primary">Map</span>
+                </h1>
+                <p className="text-base text-muted-foreground">
+                  Search any physical file in your office by File Number or Name
+                </p>
+              </div>
+
+              {/* Google-style Pill Search Bar (Large) */}
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  setActiveTab('files');
+                }}
+                className="relative w-full"
+              >
+                <div className="flex w-full items-center overflow-hidden rounded-full border-2 border-slate-300 bg-card shadow-md transition-all focus-within:border-primary focus-within:shadow-lg">
+                  <select
+                    value={searchBy}
+                    onChange={(e) =>
+                      setSearchBy(
+                        e.target.value as 'all' | 'fileCode' | 'title' | 'location' | 'person'
+                      )
+                    }
+                    aria-label="Search by field"
+                    className="h-16 shrink-0 cursor-pointer bg-slate-50 pl-5 pr-3 text-sm font-semibold text-foreground focus:outline-none"
+                  >
+                    <option value="all">All</option>
+                    <option value="fileCode">File No.</option>
+                    <option value="title">File Name</option>
+                    <option value="location">Stored On</option>
+                    <option value="person">Taken Out By</option>
+                  </select>
+                  <div className="h-8 w-px bg-slate-300" />
+                  <div className="relative flex flex-1 items-center">
+                    <Search
+                      size={19}
+                      className="pointer-events-none absolute left-4 text-muted-foreground"
+                    />
+                    <input
+                      type="text"
+                      value={searchQuery}
+                      onChange={(e) => setSearchQuery(e.target.value)}
+                      placeholder={
+                        searchBy === 'fileCode'
+                          ? 'Enter File Number (e.g., FIN-014)...'
+                          : searchBy === 'title'
+                          ? 'Enter File Name (e.g., GST Returns)...'
+                          : searchBy === 'location'
+                          ? 'Enter Room, Cupboard, or Shelf (e.g., RM-101)...'
+                          : searchBy === 'person'
+                          ? 'Enter person name (e.g., Priya)...'
+                          : 'Search file number, name, stored on, or #tag...'
+                      }
+                      autoFocus
+                      className="h-16 w-full bg-transparent pl-12 pr-4 text-base text-foreground placeholder:text-muted-foreground focus:outline-none"
+                    />
+                  </div>
+                  {hasHomeQuery && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setFileNumberQuery('');
+                        setSearchQuery('');
+                      }}
+                      className="mr-2 rounded-full bg-slate-100 px-3 py-1.5 text-xs font-semibold text-slate-600 hover:bg-slate-200 cursor-pointer"
+                    >
+                      Clear
+                    </button>
+                  )}
+                  <Button
+                    type="submit"
+                    className="mr-2.5 h-11 rounded-full px-7 text-base font-semibold"
+                  >
+                    Search
+                  </Button>
+                </div>
+
+                {/* Live Quick Results under Search Bar */}
+                {hasHomeQuery && (
+                  <Card className="mt-2.5 overflow-hidden border-slate-300 shadow-lg">
+                    {homeQuickResults.length === 0 ? (
+                      <div className="px-4 py-5 text-center text-sm text-muted-foreground">
+                        No matching files found.
+                      </div>
+                    ) : (
+                      <div className="divide-y divide-slate-200">
+                        {homeQuickResults.map((file) => (
+                          <button
+                            key={file.id}
+                            type="button"
+                            onClick={() => setFileModal({ open: true, existing: file })}
+                            className="flex w-full items-center justify-between gap-3 px-4 py-2.5 text-left transition-colors hover:bg-slate-50 cursor-pointer"
+                          >
+                            <div className="flex min-w-0 items-center gap-2.5">
+                              {file.fileCode && (
+                                <span className="shrink-0 rounded-md bg-primary/10 px-2 py-0.5 text-xs font-bold text-primary">
+                                  {file.fileCode}
+                                </span>
+                              )}
+                              <span className="truncate text-sm font-semibold text-foreground">
+                                {file.title}
+                              </span>
+                            </div>
+                            <span className="shrink-0 text-xs text-muted-foreground">
+                              {getLocationBreadcrumb(file.locationId, locationMap)}
+                            </span>
+                          </button>
+                        ))}
+                        <button
+                          type="button"
+                          onClick={() => setActiveTab('files')}
+                          className="w-full bg-slate-50 px-4 py-2 text-center text-xs font-semibold text-primary hover:bg-slate-100 cursor-pointer"
+                        >
+                          View all results in table →
+                        </button>
+                      </div>
+                    )}
+                  </Card>
+                )}
+              </form>
+
+              {/* Customizable Function Buttons Below Search */}
+              <div className="mt-8 grid w-full grid-cols-3 gap-2.5 sm:grid-cols-5">
+                {homeButtons
+                  .filter((b) => b.visible)
+                  .map((b) => {
+                    const cfg = homeButtonConfig[b.id];
+                    return (
+                      <button
+                        key={b.id}
+                        type="button"
+                        onClick={cfg.onClick}
+                        className="group flex flex-col items-center gap-2 rounded-2xl border border-border bg-card p-3.5 text-center shadow-xs transition-all hover:border-primary/50 hover:shadow-md cursor-pointer"
+                      >
+                        <div
+                          className={cn(
+                            'flex h-10 w-10 items-center justify-center rounded-xl',
+                            cfg.iconBg
+                          )}
+                        >
+                          {cfg.icon}
+                        </div>
+                        <span className="text-xs font-semibold text-foreground">
+                          {cfg.label}
+                        </span>
+                        <span className="text-[11px] text-muted-foreground">
+                          {cfg.subtitle}
+                        </span>
+                      </button>
+                    );
+                  })}
+              </div>
+
+              <button
+                type="button"
+                onClick={() => setCustomizeHomeOpen(true)}
+                className="mt-4 inline-flex items-center gap-1.5 rounded-full border border-border bg-card px-3.5 py-1.5 text-xs font-medium text-muted-foreground shadow-xs transition-colors hover:bg-secondary hover:text-foreground cursor-pointer"
+              >
+                <SlidersHorizontal size={13} />
+                Customize buttons
+              </button>
+            </div>
+          </main>
+
+          {/* Subtle Bottom Footer */}
+          <footer className="flex flex-wrap items-center justify-between gap-4 border-t border-border bg-card px-6 py-2.5 text-xs text-muted-foreground">
+            <div className="flex flex-wrap items-center gap-4">
+              <span>
+                <strong className="text-foreground">blueprint.bson:</strong>{' '}
+                {storageInfo ? formatBytes(storageInfo.blueprint.sizeBytes) : '—'}
+              </span>
+              <span>
+                <strong className="text-foreground">files.bson:</strong>{' '}
+                {storageInfo ? formatBytes(storageInfo.files.sizeBytes) : '—'}
+              </span>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-4">
+              <div className="flex items-center gap-2">
+                <span>Start on Boot</span>
+                <Switch
+                  checked={appSettings.autoStartOnBoot}
+                  onCheckedChange={handleToggleAutoStart}
+                />
+              </div>
+              <div className="flex items-center gap-2">
+                <span>Keep in Tray</span>
+                <Switch
+                  checked={appSettings.runInBackground}
+                  onCheckedChange={handleToggleBackground}
+                  activeClassName="bg-emerald-600"
+                />
+              </div>
+            </div>
+          </footer>
+        </div>
+      ) : (
+        <>
       {/* Sidebar */}
       <aside className="flex w-64 shrink-0 flex-col gap-5 border-r border-border bg-card px-3.5 py-4">
-        <div className="flex items-center gap-3 px-1.5">
+        <button
+          type="button"
+          onClick={() => setActiveTab('home')}
+          className="flex items-center gap-3 rounded-lg px-1.5 py-1 text-left transition-colors hover:bg-secondary cursor-pointer"
+          title="Back to Home Search"
+        >
           <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-primary text-primary-foreground shadow-sm">
             <MapPin size={19} />
           </div>
@@ -973,9 +1488,18 @@ export function App() {
               Office File Locator
             </span>
           </div>
-        </div>
+        </button>
 
         <nav className="flex flex-col gap-1">
+          <button
+            type="button"
+            onClick={() => setActiveTab('home')}
+            className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-medium text-slate-600 transition-colors hover:bg-secondary hover:text-foreground cursor-pointer"
+          >
+            <Home size={16} />
+            <span>Home</span>
+          </button>
+
           <button
             type="button"
             onClick={() => setActiveTab('files')}
@@ -1041,6 +1565,20 @@ export function App() {
                 {stats.checkedOut}
               </span>
             )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setActiveTab('backup')}
+            className={cn(
+              'flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-medium transition-colors cursor-pointer',
+              activeTab === 'backup'
+                ? 'bg-accent font-semibold text-accent-foreground'
+                : 'text-slate-600 hover:bg-secondary hover:text-foreground'
+            )}
+          >
+            <HardDriveUpload size={16} />
+            <span>Backup</span>
           </button>
         </nav>
 
@@ -1350,7 +1888,9 @@ export function App() {
           </div>
         </header>
 
-        {activeTab === 'blueprint' ? (
+        {activeTab === 'backup' ? (
+          <BackupPage onNotify={showToast} />
+        ) : activeTab === 'blueprint' ? (
           <OfficeBlueprint
             locations={data.locations}
             files={data.files}
@@ -1710,6 +2250,8 @@ export function App() {
           </section>
         )}
       </main>
+        </>
+      )}
 
       {locationModal.open && (
         <LocationModal
@@ -1767,6 +2309,89 @@ export function App() {
           onSyncNow={handleSyncNow}
           onClose={() => setSyncModalOpen(false)}
         />
+      )}
+
+      {customizeHomeOpen && (
+        <Dialog open onOpenChange={(open) => !open && setCustomizeHomeOpen(false)}>
+          <DialogContent className="max-w-md" onClose={() => setCustomizeHomeOpen(false)}>
+            <DialogHeader>
+              <DialogTitle>Customize Home Buttons</DialogTitle>
+              <DialogDescription>
+                Show, hide, or reorder the shortcut buttons shown below search. Saved
+                automatically on this PC.
+              </DialogDescription>
+            </DialogHeader>
+
+            <div className="flex max-h-80 flex-col gap-1.5 overflow-y-auto pr-1">
+              {homeButtons.map((b, idx) => {
+                const cfg = homeButtonConfig[b.id];
+                return (
+                  <div
+                    key={b.id}
+                    className="flex items-center justify-between gap-2 rounded-lg border border-border bg-slate-50 px-3 py-2"
+                  >
+                    <div className="flex items-center gap-2.5">
+                      <div
+                        className={cn(
+                          'flex h-7 w-7 items-center justify-center rounded-lg',
+                          cfg.iconBg
+                        )}
+                      >
+                        {cfg.icon}
+                      </div>
+                      <span className="text-sm font-medium text-foreground">
+                        {cfg.label}
+                      </span>
+                    </div>
+
+                    <div className="flex items-center gap-1.5">
+                      <Button
+                        type="button"
+                        size="icon"
+                        variant="outline"
+                        disabled={idx === 0}
+                        onClick={() => moveHomeButton(idx, -1)}
+                        className="h-7 w-7"
+                        title="Move up"
+                      >
+                        <ArrowUp size={13} />
+                      </Button>
+                      <Button
+                        type="button"
+                        size="icon"
+                        variant="outline"
+                        disabled={idx === homeButtons.length - 1}
+                        onClick={() => moveHomeButton(idx, 1)}
+                        className="h-7 w-7"
+                        title="Move down"
+                      >
+                        <ArrowDown size={13} />
+                      </Button>
+                      <Switch
+                        checked={b.visible}
+                        onCheckedChange={() => toggleHomeButton(b.id)}
+                      />
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            <div className="mt-4 flex items-center justify-between">
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => setHomeButtons(DEFAULT_HOME_BUTTONS)}
+              >
+                Reset Default
+              </Button>
+              <Button type="button" size="sm" onClick={() => setCustomizeHomeOpen(false)}>
+                Done
+              </Button>
+            </div>
+          </DialogContent>
+        </Dialog>
       )}
 
       {toast && (

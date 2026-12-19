@@ -7,6 +7,7 @@ import { BsonStore } from './bsonStore';
 import { SyncManager } from './syncManager';
 import type {
   AppSettings,
+  BackupItem,
   ExcelImportRow,
   OfficeFile,
   OfficeLocation,
@@ -42,6 +43,9 @@ function getSyncManager(): SyncManager {
     syncManager = new SyncManager(getStore(), {
       onDataUpdated: (data) => {
         win?.webContents.send('filemap:data-updated', data)
+      },
+      onBackupUpdated: (backup) => {
+        win?.webContents.send('filemap:backup-updated', backup)
       },
       onStatusChanged: (status) => {
         win?.webContents.send('filemap:sync-status-changed', status)
@@ -107,6 +111,207 @@ function registerIpcHandlers() {
     applyAutoStart(appSettings.autoStartOnBoot)
     updateTrayMenu()
     return appSettings
+  })
+
+  // ---------------- File & Folder Backup Handlers ----------------
+  ipcMain.handle('filemap:backup-load', async () => {
+    return getStore().loadBackupData()
+  })
+
+  ipcMain.handle('filemap:backup-select-dest', async () => {
+    const targetWin = win ?? BrowserWindow.getFocusedWindow()
+    const options: Electron.OpenDialogOptions = {
+      title: 'Select Backup Location Folder',
+      properties: ['openDirectory', 'createDirectory'],
+    }
+    const result = targetWin
+      ? await dialog.showOpenDialog(targetWin, options)
+      : await dialog.showOpenDialog(options)
+    const current = await getStore().loadBackupData()
+    if (result.canceled || result.filePaths.length === 0) {
+      return current
+    }
+    const next = { ...current, destinationPath: result.filePaths[0] }
+    await getStore().saveBackupData(next)
+    await getSyncManager().enqueueOperation({
+      id: `op_${Date.now().toString(36)}`,
+      timestamp: new Date().toISOString(),
+      type: 'replace_backup',
+      backup: next,
+    })
+    return next
+  })
+
+  ipcMain.handle('filemap:backup-add-files', async () => {
+    const targetWin = win ?? BrowserWindow.getFocusedWindow()
+    const options: Electron.OpenDialogOptions = {
+      title: 'Select Files to Backup',
+      properties: ['openFile', 'multiSelections'],
+    }
+    const result = targetWin
+      ? await dialog.showOpenDialog(targetWin, options)
+      : await dialog.showOpenDialog(options)
+    const current = await getStore().loadBackupData()
+    if (result.canceled || result.filePaths.length === 0) {
+      return current
+    }
+    const existingPaths = new Set(current.items.map((i) => i.sourcePath))
+    const added: BackupItem[] = result.filePaths
+      .filter((p) => !existingPaths.has(p))
+      .map((p) => ({
+        id: `bkp_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
+        name: path.basename(p),
+        sourcePath: p,
+        kind: 'file',
+        backedUp: false,
+        lastBackedUpAt: null,
+        backupTargetPath: null,
+        lastError: null,
+      }))
+    const next = { ...current, items: [...current.items, ...added] }
+    await getStore().saveBackupData(next)
+    if (added.length > 0) {
+      await getSyncManager().enqueueOperation({
+        id: `op_${Date.now().toString(36)}`,
+        timestamp: new Date().toISOString(),
+        type: 'replace_backup',
+        backup: next,
+      })
+    }
+    return next
+  })
+
+  ipcMain.handle('filemap:backup-add-folders', async () => {
+    const targetWin = win ?? BrowserWindow.getFocusedWindow()
+    const options: Electron.OpenDialogOptions = {
+      title: 'Select Folders to Backup',
+      properties: ['openDirectory', 'multiSelections'],
+    }
+    const result = targetWin
+      ? await dialog.showOpenDialog(targetWin, options)
+      : await dialog.showOpenDialog(options)
+    const current = await getStore().loadBackupData()
+    if (result.canceled || result.filePaths.length === 0) {
+      return current
+    }
+    const existingPaths = new Set(current.items.map((i) => i.sourcePath))
+    const added: BackupItem[] = result.filePaths
+      .filter((p) => !existingPaths.has(p))
+      .map((p) => ({
+        id: `bkp_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
+        name: path.basename(p),
+        sourcePath: p,
+        kind: 'folder',
+        backedUp: false,
+        lastBackedUpAt: null,
+        backupTargetPath: null,
+        lastError: null,
+      }))
+    const next = { ...current, items: [...current.items, ...added] }
+    await getStore().saveBackupData(next)
+    if (added.length > 0) {
+      await getSyncManager().enqueueOperation({
+        id: `op_${Date.now().toString(36)}`,
+        timestamp: new Date().toISOString(),
+        type: 'replace_backup',
+        backup: next,
+      })
+    }
+    return next
+  })
+
+  ipcMain.handle('filemap:backup-remove-item', async (_event, id: string) => {
+    const current = await getStore().loadBackupData()
+    const next = {
+      ...current,
+      items: current.items.filter((i) => i.id !== id),
+    }
+    await getStore().saveBackupData(next)
+    await getSyncManager().enqueueOperation({
+      id: `op_${Date.now().toString(36)}`,
+      timestamp: new Date().toISOString(),
+      type: 'replace_backup',
+      backup: next,
+    })
+    return next
+  })
+
+  const performSingleBackup = async (item: BackupItem, destinationPath: string): Promise<BackupItem> => {
+    if (!destinationPath) {
+      return { ...item, backedUp: false, lastError: 'Please select a backup location first.' }
+    }
+    try {
+      await fs.mkdir(destinationPath, { recursive: true })
+      const targetPath = path.join(destinationPath, item.name)
+      await fs.cp(item.sourcePath, targetPath, { recursive: true, force: true })
+      return {
+        ...item,
+        backedUp: true,
+        lastBackedUpAt: new Date().toISOString(),
+        backupTargetPath: targetPath,
+        lastError: null,
+      }
+    } catch (err) {
+      return {
+        ...item,
+        backedUp: false,
+        lastError: err instanceof Error ? err.message : 'Backup failed',
+      }
+    }
+  }
+
+  ipcMain.handle('filemap:backup-run-item', async (_event, id: string) => {
+    const current = await getStore().loadBackupData()
+    let updatedItem: BackupItem | undefined
+    const items = await Promise.all(
+      current.items.map(async (item) => {
+        if (item.id !== id) return item
+        updatedItem = await performSingleBackup(item, current.destinationPath)
+        return updatedItem
+      })
+    )
+    const next = { ...current, items }
+    await getStore().saveBackupData(next)
+    await getSyncManager().enqueueOperation({
+      id: `op_${Date.now().toString(36)}`,
+      timestamp: new Date().toISOString(),
+      type: 'replace_backup',
+      backup: next,
+    })
+    return {
+      data: next,
+      ok: Boolean(updatedItem?.backedUp),
+      error: updatedItem?.lastError ?? undefined,
+    }
+  })
+
+  ipcMain.handle('filemap:backup-run-all', async () => {
+    const current = await getStore().loadBackupData()
+    let successCount = 0
+    let failCount = 0
+    const items: BackupItem[] = []
+    for (const item of current.items) {
+      const updated = await performSingleBackup(item, current.destinationPath)
+      if (updated.backedUp) successCount += 1
+      else failCount += 1
+      items.push(updated)
+    }
+    const next = { ...current, items }
+    await getStore().saveBackupData(next)
+    await getSyncManager().enqueueOperation({
+      id: `op_${Date.now().toString(36)}`,
+      timestamp: new Date().toISOString(),
+      type: 'replace_backup',
+      backup: next,
+    })
+    return { data: next, successCount, failCount }
+  })
+
+  ipcMain.handle('filemap:backup-open-dest', async () => {
+    const current = await getStore().loadBackupData()
+    if (current.destinationPath) {
+      await shell.openPath(current.destinationPath)
+    }
   })
 
   ipcMain.handle('filemap:storage-info', async () => {

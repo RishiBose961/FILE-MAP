@@ -4,6 +4,7 @@ import { existsSync } from 'node:fs';
 import path from 'node:path';
 import type {
   AppSettings,
+  BackupData,
   FileMapData,
   OfficeFile,
   OfficeLocation,
@@ -83,6 +84,10 @@ function normalizeFile(raw: Partial<OfficeFile>): OfficeFile {
     fileCode: String(raw.fileCode ?? ''),
     category: String(raw.category ?? 'General'),
     locationId: raw.locationId ? String(raw.locationId) : null,
+    roomId: raw.roomId ? String(raw.roomId) : undefined,
+    roomName: raw.roomName ? String(raw.roomName) : undefined,
+    locationName: raw.locationName ? String(raw.locationName) : undefined,
+    locationPath: raw.locationPath ? String(raw.locationPath) : undefined,
     positionDetail: String(raw.positionDetail ?? ''),
     status: raw.status ?? 'stored',
     checkedOutTo: String(raw.checkedOutTo ?? ''),
@@ -102,6 +107,7 @@ export class BsonStore {
   private readonly queuePath: string;
   private readonly syncConfigPath: string;
   private readonly appSettingsPath: string;
+  private readonly backupPath: string;
 
   constructor(dataDir: string) {
     this.dataDir = dataDir;
@@ -111,6 +117,7 @@ export class BsonStore {
     this.queuePath = path.join(dataDir, 'sync-queue.bson');
     this.syncConfigPath = path.join(dataDir, 'sync-config.bson');
     this.appSettingsPath = path.join(dataDir, 'app-settings.bson');
+    this.backupPath = path.join(dataDir, 'backup.bson');
   }
 
   getFolderPath(): string {
@@ -360,6 +367,30 @@ export class BsonStore {
     );
   }
 
+  async loadBackupData(): Promise<BackupData> {
+    if (!existsSync(this.backupPath)) {
+      return { destinationPath: '', items: [] };
+    }
+    try {
+      const buf = await fs.readFile(this.backupPath);
+      if (buf.byteLength === 0) return { destinationPath: '', items: [] };
+      const doc = BSON.deserialize(buf) as Partial<BackupData>;
+      return {
+        destinationPath: typeof doc.destinationPath === 'string' ? doc.destinationPath : '',
+        items: Array.isArray(doc.items) ? doc.items : [],
+      };
+    } catch {
+      return { destinationPath: '', items: [] };
+    }
+  }
+
+  async saveBackupData(backup: BackupData): Promise<void> {
+    await this.writeAtomicBson(
+      this.backupPath,
+      backup as unknown as Record<string, unknown>
+    );
+  }
+
   async loadSyncQueue(): Promise<SyncOperation[]> {
     if (!existsSync(this.queuePath)) return [];
     try {
@@ -408,6 +439,8 @@ export class BsonStore {
       } else if (op.type === 'replace_blueprint') {
         locations = op.locations.map(normalizeLocation).filter((l) => l.id);
         bpChanged = true;
+      } else if (op.type === 'replace_backup' && op.backup) {
+        await this.saveBackupData(op.backup);
       }
     }
 

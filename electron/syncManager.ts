@@ -3,6 +3,7 @@ import http from 'node:http';
 import os from 'node:os';
 import type { BsonStore } from './bsonStore';
 import type {
+  BackupData,
   FileMapData,
   SyncConfig,
   SyncOperation,
@@ -32,6 +33,7 @@ function buildBaseUrl(adminIp: string, port: number): string {
 export class SyncManager {
   private readonly store: BsonStore;
   private readonly onDataUpdated: (data: FileMapData) => void;
+  private readonly onBackupUpdated: (backup: BackupData) => void;
   private readonly onStatusChanged: (status: SyncStatus) => void;
 
   private config: SyncConfig = { role: 'standalone', adminIp: '', port: 4747 };
@@ -46,11 +48,13 @@ export class SyncManager {
     store: BsonStore,
     callbacks: {
       onDataUpdated: (data: FileMapData) => void;
+      onBackupUpdated: (backup: BackupData) => void;
       onStatusChanged: (status: SyncStatus) => void;
     }
   ) {
     this.store = store;
     this.onDataUpdated = callbacks.onDataUpdated;
+    this.onBackupUpdated = callbacks.onBackupUpdated;
     this.onStatusChanged = callbacks.onStatusChanged;
   }
 
@@ -182,11 +186,19 @@ export class SyncManager {
           const ops = Array.isArray(decoded.ops) ? decoded.ops : [];
 
           const updated = await this.store.applySyncOperations(ops);
+          const updatedBackup = await this.store.loadBackupData();
           this.lastSyncedAt = new Date().toISOString();
           this.onDataUpdated(updated);
+          if (ops.some((o) => o.type === 'replace_backup')) {
+            this.onBackupUpdated(updatedBackup);
+          }
           void this.emitStatus();
 
-          const reply = BSON.serialize({ ok: true, data: updated });
+          const reply = BSON.serialize({
+            ok: true,
+            data: updated,
+            backup: updatedBackup,
+          });
           res.writeHead(200, {
             'Content-Type': 'application/octet-stream',
             'Content-Length': reply.byteLength,
@@ -320,6 +332,7 @@ export class SyncManager {
       const decoded = BSON.deserialize(replyBuf) as {
         ok?: boolean;
         data?: FileMapData;
+        backup?: BackupData;
       };
 
       await this.store.saveSyncQueue([]);
@@ -327,6 +340,10 @@ export class SyncManager {
         await this.store.saveBlueprint(decoded.data.locations);
         await this.store.saveFiles(decoded.data.files);
         this.onDataUpdated(decoded.data);
+      }
+      if (decoded.backup) {
+        await this.store.saveBackupData(decoded.backup);
+        this.onBackupUpdated(decoded.backup);
       }
 
       this.adminOnline = true;

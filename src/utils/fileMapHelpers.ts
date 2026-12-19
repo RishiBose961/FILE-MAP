@@ -92,6 +92,37 @@ export function getDescendantLocationIds(
   return ids;
 }
 
+export function enrichFileWithLocation(
+  file: OfficeFile,
+  locationMap: Map<string, OfficeLocation>
+): OfficeFile {
+  if (!file.locationId) {
+    return {
+      ...file,
+      roomId: null,
+      roomName: undefined,
+      locationName: undefined,
+      locationPath: undefined,
+    };
+  }
+  const path = getLocationPath(file.locationId, locationMap);
+  if (path.length === 0) {
+    return file;
+  }
+  const room = path.find((l) => l.type === 'room') ?? path[0];
+  const target = path[path.length - 1];
+  const locationPath = path
+    .map((l) => (l.code && l.code !== l.name ? `${l.name} (${l.code})` : l.name))
+    .join(' › ');
+  return {
+    ...file,
+    roomId: room.id,
+    roomName: room.name,
+    locationName: target.name,
+    locationPath,
+  };
+}
+
 export function getSortedLocationOptions(
   locations: OfficeLocation[]
 ): { id: string; label: string; depth: number }[] {

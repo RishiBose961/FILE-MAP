@@ -1,6 +1,7 @@
 import { ipcRenderer, contextBridge } from 'electron'
 import type {
   AppSettings,
+  BackupData,
   FileMapApi,
   FileMapData,
   OfficeFile,
@@ -40,6 +41,20 @@ const fileMapApi: FileMapApi = {
       cb(status)
     ipcRenderer.on('filemap:sync-status-changed', listener)
     return () => ipcRenderer.off('filemap:sync-status-changed', listener)
+  },
+  loadBackupData: () => ipcRenderer.invoke('filemap:backup-load'),
+  selectBackupDestination: () => ipcRenderer.invoke('filemap:backup-select-dest'),
+  addBackupFiles: () => ipcRenderer.invoke('filemap:backup-add-files'),
+  addBackupFolders: () => ipcRenderer.invoke('filemap:backup-add-folders'),
+  removeBackupItem: (id: string) => ipcRenderer.invoke('filemap:backup-remove-item', id),
+  runBackupItem: (id: string) => ipcRenderer.invoke('filemap:backup-run-item', id),
+  runBackupAll: () => ipcRenderer.invoke('filemap:backup-run-all'),
+  openBackupDestination: () => ipcRenderer.invoke('filemap:backup-open-dest'),
+  onBackupUpdated: (cb: (backup: BackupData) => void) => {
+    const listener = (_event: Electron.IpcRendererEvent, backup: BackupData) =>
+      cb(backup)
+    ipcRenderer.on('filemap:backup-updated', listener)
+    return () => ipcRenderer.off('filemap:backup-updated', listener)
   },
 }
 
