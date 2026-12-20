@@ -35844,6 +35844,18 @@ class SyncManager {
           res.end(buf);
           return;
         }
+        if (req.method === "GET" && url === "/api/bson/backup") {
+          this.recordClient(req, "Synced backup.bson");
+          void this.emitStatus();
+          const backup = await this.store.loadBackupData();
+          const buf = bson.serialize(backup);
+          res.writeHead(200, {
+            "Content-Type": "application/octet-stream",
+            "Content-Length": buf.byteLength
+          });
+          res.end(buf);
+          return;
+        }
         if (req.method === "POST" && url === "/api/sync") {
           this.recordClient(req, "Synced changes");
           const chunks = [];
@@ -35910,9 +35922,10 @@ class SyncManager {
       return { ok: false, error: "Please enter the Admin IP address first." };
     }
     try {
-      const [bpRes, filesRes] = await Promise.all([
+      const [bpRes, filesRes, backupRes] = await Promise.all([
         fetch(`${baseUrl}/api/bson/blueprint`, { signal: AbortSignal.timeout(5e3) }),
-        fetch(`${baseUrl}/api/bson/files`, { signal: AbortSignal.timeout(5e3) })
+        fetch(`${baseUrl}/api/bson/files`, { signal: AbortSignal.timeout(5e3) }),
+        fetch(`${baseUrl}/api/bson/backup`, { signal: AbortSignal.timeout(5e3) })
       ]);
       if (!bpRes.ok || !filesRes.ok) {
         throw new Error("Admin server returned an error.");
@@ -35921,6 +35934,16 @@ class SyncManager {
       const filesBuf = Buffer.from(await filesRes.arrayBuffer());
       await this.store.writeRawBson("blueprint", bpBuf);
       await this.store.writeRawBson("files", filesBuf);
+      if (backupRes.ok) {
+        const bkpBuf = Buffer.from(await backupRes.arrayBuffer());
+        const bkpDoc = bson.deserialize(bkpBuf);
+        const backupData = {
+          destinationPath: typeof bkpDoc.destinationPath === "string" ? bkpDoc.destinationPath : "",
+          items: Array.isArray(bkpDoc.items) ? bkpDoc.items : []
+        };
+        await this.store.saveBackupData(backupData);
+        this.onBackupUpdated(backupData);
+      }
       const data = await this.store.load();
       this.adminOnline = true;
       this.lastSyncedAt = (/* @__PURE__ */ new Date()).toISOString();
@@ -35955,6 +35978,22 @@ class SyncManager {
           signal: AbortSignal.timeout(3500)
         });
         if (!pingRes.ok) throw new Error("Admin server unreachable");
+        try {
+          const bkpRes = await fetch(`${baseUrl}/api/bson/backup`, {
+            signal: AbortSignal.timeout(4e3)
+          });
+          if (bkpRes.ok) {
+            const bkpBuf = Buffer.from(await bkpRes.arrayBuffer());
+            const bkpDoc = bson.deserialize(bkpBuf);
+            const backupData = {
+              destinationPath: typeof bkpDoc.destinationPath === "string" ? bkpDoc.destinationPath : "",
+              items: Array.isArray(bkpDoc.items) ? bkpDoc.items : []
+            };
+            await this.store.saveBackupData(backupData);
+            this.onBackupUpdated(backupData);
+          }
+        } catch {
+        }
         this.adminOnline = true;
         this.lastError = null;
         await this.emitStatus();
@@ -36116,8 +36155,10 @@ function registerIpcHandlers() {
     if (result.canceled || result.filePaths.length === 0) {
       return current;
     }
+    const syncStatus = await getSyncManager().getStatus();
+    const canAutoBackup = syncStatus.role !== "employee" && Boolean(current.destinationPath);
     const existingPaths = new Set(current.items.map((i) => i.sourcePath));
-    const added = result.filePaths.filter((p) => !existingPaths.has(p)).map((p) => ({
+    const rawAdded = result.filePaths.filter((p) => !existingPaths.has(p)).map((p) => ({
       id: `bkp_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
       name: path.basename(p),
       sourcePath: p,
@@ -36127,6 +36168,7 @@ function registerIpcHandlers() {
       backupTargetPath: null,
       lastError: null
     }));
+    const added = canAutoBackup ? await Promise.all(rawAdded.map((item) => performSingleBackup(item, current.destinationPath))) : rawAdded;
     const next = { ...current, items: [...current.items, ...added] };
     await getStore().saveBackupData(next);
     if (added.length > 0) {
@@ -36150,8 +36192,10 @@ function registerIpcHandlers() {
     if (result.canceled || result.filePaths.length === 0) {
       return current;
     }
+    const syncStatus = await getSyncManager().getStatus();
+    const canAutoBackup = syncStatus.role !== "employee" && Boolean(current.destinationPath);
     const existingPaths = new Set(current.items.map((i) => i.sourcePath));
-    const added = result.filePaths.filter((p) => !existingPaths.has(p)).map((p) => ({
+    const rawAdded = result.filePaths.filter((p) => !existingPaths.has(p)).map((p) => ({
       id: `bkp_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
       name: path.basename(p),
       sourcePath: p,
@@ -36161,6 +36205,7 @@ function registerIpcHandlers() {
       backupTargetPath: null,
       lastError: null
     }));
+    const added = canAutoBackup ? await Promise.all(rawAdded.map((item) => performSingleBackup(item, current.destinationPath))) : rawAdded;
     const next = { ...current, items: [...current.items, ...added] };
     await getStore().saveBackupData(next);
     if (added.length > 0) {

@@ -197,6 +197,19 @@ export class SyncManager {
           return;
         }
 
+        if (req.method === 'GET' && url === '/api/bson/backup') {
+          this.recordClient(req, 'Synced backup.bson');
+          void this.emitStatus();
+          const backup = await this.store.loadBackupData();
+          const buf = BSON.serialize(backup);
+          res.writeHead(200, {
+            'Content-Type': 'application/octet-stream',
+            'Content-Length': buf.byteLength,
+          });
+          res.end(buf);
+          return;
+        }
+
         if (req.method === 'POST' && url === '/api/sync') {
           this.recordClient(req, 'Synced changes');
           const chunks: Buffer[] = [];
@@ -274,9 +287,10 @@ export class SyncManager {
     }
 
     try {
-      const [bpRes, filesRes] = await Promise.all([
+      const [bpRes, filesRes, backupRes] = await Promise.all([
         fetch(`${baseUrl}/api/bson/blueprint`, { signal: AbortSignal.timeout(5000) }),
         fetch(`${baseUrl}/api/bson/files`, { signal: AbortSignal.timeout(5000) }),
+        fetch(`${baseUrl}/api/bson/backup`, { signal: AbortSignal.timeout(5000) }),
       ]);
 
       if (!bpRes.ok || !filesRes.ok) {
@@ -288,6 +302,17 @@ export class SyncManager {
 
       await this.store.writeRawBson('blueprint', bpBuf);
       await this.store.writeRawBson('files', filesBuf);
+
+      if (backupRes.ok) {
+        const bkpBuf = Buffer.from(await backupRes.arrayBuffer());
+        const bkpDoc = BSON.deserialize(bkpBuf) as Partial<BackupData>;
+        const backupData: BackupData = {
+          destinationPath: typeof bkpDoc.destinationPath === 'string' ? bkpDoc.destinationPath : '',
+          items: Array.isArray(bkpDoc.items) ? bkpDoc.items : [],
+        };
+        await this.store.saveBackupData(backupData);
+        this.onBackupUpdated(backupData);
+      }
 
       const data = await this.store.load();
       this.adminOnline = true;
@@ -332,6 +357,26 @@ export class SyncManager {
           signal: AbortSignal.timeout(3500),
         });
         if (!pingRes.ok) throw new Error('Admin server unreachable');
+
+        // Also pull latest backup.bson so Employee sees Admin's green ticks automatically
+        try {
+          const bkpRes = await fetch(`${baseUrl}/api/bson/backup`, {
+            signal: AbortSignal.timeout(4000),
+          });
+          if (bkpRes.ok) {
+            const bkpBuf = Buffer.from(await bkpRes.arrayBuffer());
+            const bkpDoc = BSON.deserialize(bkpBuf) as Partial<BackupData>;
+            const backupData: BackupData = {
+              destinationPath: typeof bkpDoc.destinationPath === 'string' ? bkpDoc.destinationPath : '',
+              items: Array.isArray(bkpDoc.items) ? bkpDoc.items : [],
+            };
+            await this.store.saveBackupData(backupData);
+            this.onBackupUpdated(backupData);
+          }
+        } catch {
+          // ignore backup pull failure on transient timeout
+        }
+
         this.adminOnline = true;
         this.lastError = null;
         await this.emitStatus();

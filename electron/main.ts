@@ -155,8 +155,10 @@ function registerIpcHandlers() {
     if (result.canceled || result.filePaths.length === 0) {
       return current
     }
+    const syncStatus = await getSyncManager().getStatus()
+    const canAutoBackup = syncStatus.role !== 'employee' && Boolean(current.destinationPath)
     const existingPaths = new Set(current.items.map((i) => i.sourcePath))
-    const added: BackupItem[] = result.filePaths
+    const rawAdded: BackupItem[] = result.filePaths
       .filter((p) => !existingPaths.has(p))
       .map((p) => ({
         id: `bkp_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
@@ -168,6 +170,9 @@ function registerIpcHandlers() {
         backupTargetPath: null,
         lastError: null,
       }))
+    const added = canAutoBackup
+      ? await Promise.all(rawAdded.map((item) => performSingleBackup(item, current.destinationPath)))
+      : rawAdded
     const next = { ...current, items: [...current.items, ...added] }
     await getStore().saveBackupData(next)
     if (added.length > 0) {
@@ -194,8 +199,10 @@ function registerIpcHandlers() {
     if (result.canceled || result.filePaths.length === 0) {
       return current
     }
+    const syncStatus = await getSyncManager().getStatus()
+    const canAutoBackup = syncStatus.role !== 'employee' && Boolean(current.destinationPath)
     const existingPaths = new Set(current.items.map((i) => i.sourcePath))
-    const added: BackupItem[] = result.filePaths
+    const rawAdded: BackupItem[] = result.filePaths
       .filter((p) => !existingPaths.has(p))
       .map((p) => ({
         id: `bkp_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
@@ -207,6 +214,9 @@ function registerIpcHandlers() {
         backupTargetPath: null,
         lastError: null,
       }))
+    const added = canAutoBackup
+      ? await Promise.all(rawAdded.map((item) => performSingleBackup(item, current.destinationPath)))
+      : rawAdded
     const next = { ...current, items: [...current.items, ...added] }
     await getStore().saveBackupData(next)
     if (added.length > 0) {

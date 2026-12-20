@@ -21,13 +21,14 @@ import {
   List,
   LogOut,
   MapPin,
+  PanelLeftClose,
+  PanelLeftOpen,
   Plus,
   Power,
   RefreshCw,
   RotateCcw,
   Search,
   Server,
-  SlidersHorizontal,
   Sparkles,
   Trash2,
   Upload,
@@ -184,6 +185,7 @@ export function App() {
   const [bulkPlaceOpen, setBulkPlaceOpen] = useState(false);
   const [syncModalOpen, setSyncModalOpen] = useState(false);
   const [connectedIpsOpen, setConnectedIpsOpen] = useState(false);
+  const [sidebarOpen, setSidebarOpen] = useState(false);
   const [customizeHomeOpen, setCustomizeHomeOpen] = useState(false);
   const [homeButtons, setHomeButtons] = useState<HomeButtonPref[]>(() => {
     try {
@@ -1240,8 +1242,433 @@ export function App() {
 
   return (
     <div className="flex h-screen w-screen overflow-hidden bg-background text-foreground">
+      {/* Collapsible Sidebar: icon-only rail when closed, full sidebar when clicked open */}
+      <aside
+        className={cn(
+          'flex shrink-0 flex-col border-r border-border bg-card py-4 transition-all duration-200',
+          sidebarOpen ? 'w-64 gap-4 px-3.5' : 'w-16 items-center gap-3 px-2'
+        )}
+      >
+        <div
+          className={cn(
+            'flex items-center',
+            sidebarOpen ? 'w-full justify-between px-1' : 'flex-col gap-2'
+          )}
+        >
+          <button
+            type="button"
+            onClick={() => setActiveTab('home')}
+            className={cn(
+              'flex items-center gap-3 rounded-lg py-1 text-left transition-colors hover:bg-secondary cursor-pointer',
+              sidebarOpen ? 'px-1.5' : 'justify-center p-1'
+            )}
+            title="FileMap Home"
+          >
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-primary text-primary-foreground shadow-sm">
+              <MapPin size={19} />
+            </div>
+            {sidebarOpen && (
+              <div>
+                <h1 className="text-base font-bold leading-tight tracking-tight">FileMap</h1>
+                <span className="text-[11.5px] text-muted-foreground">
+                  Office File Locator
+                </span>
+              </div>
+            )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setSidebarOpen((prev) => !prev)}
+            title={sidebarOpen ? 'Collapse sidebar' : 'Expand sidebar'}
+            className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-border bg-slate-50 text-slate-600 transition-colors hover:bg-secondary hover:text-foreground cursor-pointer"
+          >
+            {sidebarOpen ? <PanelLeftClose size={16} /> : <PanelLeftOpen size={16} />}
+          </button>
+        </div>
+
+        <nav className={cn('flex flex-col gap-1', sidebarOpen ? 'w-full' : 'w-full items-center')}>
+          {(
+            [
+              { id: 'home', label: 'Home', icon: <Home size={17} /> },
+              {
+                id: 'files',
+                label: 'Find Files',
+                icon: <FileText size={17} />,
+                badge: stats.totalFiles,
+              },
+              {
+                id: 'map',
+                label: 'Office Places',
+                icon: <FolderTree size={17} />,
+                badge: stats.totalLocations,
+              },
+              {
+                id: 'blueprint',
+                label: 'Office Blueprint',
+                icon: <LayoutTemplate size={17} />,
+              },
+              {
+                id: 'checked_out',
+                label: 'Taken Out',
+                icon: <UserCheck size={17} />,
+                badge: stats.checkedOut > 0 ? stats.checkedOut : undefined,
+                badgeWarn: true,
+              },
+              {
+                id: 'backup',
+                label: 'Backup',
+                icon: <HardDriveUpload size={17} />,
+              },
+            ] as const
+          ).map((item) => (
+            <button
+              key={item.id}
+              type="button"
+              onClick={() => setActiveTab(item.id)}
+              title={item.label}
+              className={cn(
+                'flex items-center rounded-lg text-sm font-medium transition-colors cursor-pointer',
+                sidebarOpen ? 'w-full gap-2.5 px-3 py-2' : 'h-10 w-10 justify-center',
+                activeTab === item.id
+                  ? 'bg-accent font-semibold text-accent-foreground'
+                  : 'text-slate-600 hover:bg-secondary hover:text-foreground'
+              )}
+            >
+              {item.icon}
+              {sidebarOpen && <span>{item.label}</span>}
+              {sidebarOpen && 'badge' in item && item.badge !== undefined && (
+                <span
+                  className={cn(
+                    'ml-auto rounded-full px-2 py-0.5 text-[11px] font-semibold',
+                    'badgeWarn' in item && item.badgeWarn
+                      ? 'bg-amber-100 text-amber-800'
+                      : 'bg-secondary text-slate-600'
+                  )}
+                >
+                  {item.badge}
+                </span>
+              )}
+            </button>
+          ))}
+
+          <div className={cn('my-2 border-t border-border', sidebarOpen ? 'w-full' : 'w-8')} />
+
+          {/* Quick Action Buttons in Sidebar */}
+          <button
+            type="button"
+            onClick={() => setFileModal({ open: true, defaultLocationId: null })}
+            title="Add File"
+            className={cn(
+              'flex items-center rounded-lg text-sm font-medium text-emerald-700 transition-colors hover:bg-emerald-50 cursor-pointer',
+              sidebarOpen ? 'w-full gap-2.5 px-3 py-2' : 'h-10 w-10 justify-center'
+            )}
+          >
+            <Plus size={17} />
+            {sidebarOpen && <span>Add File</span>}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setLocationModal({ open: true })}
+            title="Add Place"
+            className={cn(
+              'flex items-center rounded-lg text-sm font-medium text-indigo-700 transition-colors hover:bg-indigo-50 cursor-pointer',
+              sidebarOpen ? 'w-full gap-2.5 px-3 py-2' : 'h-10 w-10 justify-center'
+            )}
+          >
+            <MapPin size={17} />
+            {sidebarOpen && <span>Add Place</span>}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setBulkPlaceOpen(true)}
+            title="Bulk Place"
+            className={cn(
+              'flex items-center rounded-lg text-sm font-medium text-purple-700 transition-colors hover:bg-purple-50 cursor-pointer',
+              sidebarOpen ? 'w-full gap-2.5 px-3 py-2' : 'h-10 w-10 justify-center'
+            )}
+          >
+            <Layers size={17} />
+            {sidebarOpen && <span>Bulk Place</span>}
+          </button>
+
+          <button
+            type="button"
+            onClick={handleUploadExcel}
+            title="Upload Excel"
+            className={cn(
+              'flex items-center rounded-lg text-sm font-medium text-green-700 transition-colors hover:bg-green-50 cursor-pointer',
+              sidebarOpen ? 'w-full gap-2.5 px-3 py-2' : 'h-10 w-10 justify-center'
+            )}
+          >
+            <FileSpreadsheet size={17} />
+            {sidebarOpen && <span>Upload Excel</span>}
+          </button>
+        </nav>
+
+        {!sidebarOpen ? (
+          <div className="mt-auto flex flex-col items-center gap-2">
+            {syncStatus.role === 'admin' && (
+              <button
+                type="button"
+                onClick={() => setConnectedIpsOpen(true)}
+                title={`Connected IPs (${syncStatus.connectedClients?.length ?? 0})`}
+                className="flex h-10 w-10 items-center justify-center rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 cursor-pointer"
+              >
+                <Users size={17} />
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setSyncModalOpen(true)}
+              title="Sync Setup (Admin / Employee)"
+              className="flex h-10 w-10 items-center justify-center rounded-lg border border-border bg-slate-50 text-slate-700 hover:bg-secondary cursor-pointer"
+            >
+              {syncStatus.role === 'admin' ? (
+                <Server size={17} className="text-emerald-600" />
+              ) : syncStatus.role === 'employee' && !syncStatus.adminOnline ? (
+                <WifiOff size={17} className="text-amber-600" />
+              ) : (
+                <Wifi size={17} className="text-primary" />
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => window.fileMapApi.openDataFolder()}
+              title="Open BSON Folder"
+              className="flex h-10 w-10 items-center justify-center rounded-lg border border-border bg-slate-50 text-slate-600 hover:bg-secondary cursor-pointer"
+            >
+              <FolderOpen size={17} />
+            </button>
+          </div>
+        ) : (
+          <div className="mt-auto flex w-full flex-col gap-2 overflow-y-auto">
+            {categoriesInUse.length > 0 && activeTab === 'files' && (
+              <div className="border-t border-slate-100 pt-2">
+                <div className="px-2 pb-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+                  Categories
+                </div>
+                <div className="flex max-h-28 flex-col gap-0.5 overflow-y-auto">
+                  <button
+                    type="button"
+                    onClick={() => setCategoryFilter('all')}
+                    className={cn(
+                      'rounded-md px-2.5 py-1 text-left text-xs transition-colors cursor-pointer',
+                      categoryFilter === 'all'
+                        ? 'bg-secondary font-semibold text-foreground'
+                        : 'text-slate-600 hover:bg-slate-50 hover:text-foreground'
+                    )}
+                  >
+                    All Categories
+                  </button>
+                  {categoriesInUse.map((cat) => (
+                    <button
+                      key={cat}
+                      type="button"
+                      onClick={() => setCategoryFilter(cat)}
+                      className={cn(
+                        'rounded-md px-2.5 py-1 text-left text-xs transition-colors cursor-pointer',
+                        categoryFilter === cat
+                          ? 'bg-secondary font-semibold text-foreground'
+                          : 'text-slate-600 hover:bg-slate-50 hover:text-foreground'
+                      )}
+                    >
+                      {cat}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            {/* Admin / Employee Sync Card */}
+            <div className="rounded-xl border border-border bg-slate-50 p-3">
+              <div className="flex items-center justify-between gap-2 text-xs font-semibold text-slate-700">
+                <span className="inline-flex items-center gap-1.5">
+                  {syncStatus.role === 'admin' ? (
+                    <Server size={14} className="text-emerald-600" />
+                  ) : syncStatus.role === 'employee' && !syncStatus.adminOnline ? (
+                    <WifiOff size={14} className="text-amber-600" />
+                  ) : (
+                    <Wifi size={14} className="text-primary" />
+                  )}
+                  {syncStatus.role === 'admin'
+                    ? 'Admin Server'
+                    : syncStatus.role === 'employee'
+                    ? 'Employee Sync'
+                    : 'Local Mode'}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setSyncModalOpen(true)}
+                  className="rounded px-1.5 py-0.5 text-[11px] font-medium text-primary hover:bg-primary/10 cursor-pointer"
+                >
+                  Setup
+                </button>
+              </div>
+
+              {syncStatus.role === 'admin' && (
+                <div className="mt-1.5 flex flex-col gap-1.5">
+                  <p className="truncate text-[11px] text-emerald-700">
+                    IP: {syncStatus.localIps[0] ?? 'localhost'}:{syncStatus.port}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setConnectedIpsOpen(true)}
+                    className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-2 py-1 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-100 cursor-pointer"
+                  >
+                    <Users size={12} />
+                    Connected IPs ({syncStatus.connectedClients?.length ?? 0})
+                  </button>
+                </div>
+              )}
+
+              {syncStatus.role === 'employee' && (
+                <div className="mt-1.5 flex flex-col gap-1.5">
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span
+                      className={
+                        syncStatus.adminOnline ? 'text-emerald-700' : 'text-amber-700'
+                      }
+                    >
+                      {syncStatus.adminOnline ? 'Admin Online' : 'Admin Offline'}
+                    </span>
+                    {syncStatus.pendingCount > 0 && (
+                      <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-bold text-amber-800">
+                        {syncStatus.pendingCount} queued
+                      </span>
+                    )}
+                  </div>
+                  <div className="grid grid-cols-2 gap-1">
+                    <button
+                      type="button"
+                      onClick={handleDownloadFromAdmin}
+                      className="inline-flex items-center justify-center gap-1 rounded border border-border bg-card px-1.5 py-1 text-[10.5px] font-medium hover:bg-secondary cursor-pointer"
+                    >
+                      <Download size={11} />
+                      Pull BSON
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleSyncNow}
+                      className="inline-flex items-center justify-center gap-1 rounded border border-border bg-card px-1.5 py-1 text-[10.5px] font-medium hover:bg-secondary cursor-pointer"
+                    >
+                      <RefreshCw size={11} />
+                      Sync
+                    </button>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Background & Auto-Start Switches */}
+            <div className="flex flex-col gap-2 rounded-xl border border-border bg-slate-50 p-3">
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 text-[11.5px] font-semibold text-slate-700">
+                  <Power
+                    size={13}
+                    className={
+                      appSettings.autoStartOnBoot ? 'text-primary' : 'text-slate-400'
+                    }
+                  />
+                  Start on Boot
+                </span>
+                <Switch
+                  checked={appSettings.autoStartOnBoot}
+                  onCheckedChange={handleToggleAutoStart}
+                />
+              </div>
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[11px] text-muted-foreground">
+                  Keep in Tray on Close
+                </span>
+                <Switch
+                  checked={appSettings.runInBackground}
+                  onCheckedChange={handleToggleBackground}
+                  activeClassName="bg-emerald-600"
+                />
+              </div>
+            </div>
+
+            {/* Separate BSON Storage Card */}
+            <div className="flex flex-col gap-2 rounded-xl border border-border bg-slate-50 p-3">
+              <div className="flex items-center justify-between text-xs font-semibold text-slate-700">
+                <span className="inline-flex items-center gap-1.5">
+                  <HardDrive size={14} className="text-primary" />
+                  BSON Files
+                </span>
+                <button
+                  type="button"
+                  onClick={() => window.fileMapApi.openDataFolder()}
+                  title={storageInfo?.folderPath ?? 'Open BSON folder'}
+                  className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-primary hover:bg-primary/10 cursor-pointer"
+                >
+                  <FolderOpen size={12} />
+                  Folder
+                </button>
+              </div>
+
+              <div className="flex items-center justify-between rounded-lg border border-border bg-card px-2 py-1.5 text-[11px]">
+                <div className="min-w-0">
+                  <div className="font-semibold text-foreground">blueprint.bson</div>
+                  <div className="text-[10px] text-muted-foreground">
+                    {storageInfo ? formatBytes(storageInfo.blueprint.sizeBytes) : '—'}
+                  </div>
+                </div>
+                <div className="flex gap-1">
+                  <button
+                    type="button"
+                    onClick={() => handleImportBson('blueprint')}
+                    title="Import blueprint.bson"
+                    className="rounded border border-border px-1.5 py-0.5 text-[10.5px] hover:bg-secondary cursor-pointer"
+                  >
+                    <Upload size={11} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleExportBson('blueprint')}
+                    title="Export blueprint.bson"
+                    className="rounded border border-border px-1.5 py-0.5 text-[10.5px] hover:bg-secondary cursor-pointer"
+                  >
+                    <Download size={11} />
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between rounded-lg border border-border bg-card px-2 py-1.5 text-[11px]">
+                <div className="min-w-0">
+                  <div className="font-semibold text-foreground">files.bson</div>
+                  <div className="text-[10px] text-muted-foreground">
+                    {storageInfo ? formatBytes(storageInfo.files.sizeBytes) : '—'}
+                  </div>
+                </div>
+                <div className="flex gap-1">
+                  <button
+                    type="button"
+                    onClick={() => handleImportBson('files')}
+                    title="Import files.bson"
+                    className="rounded border border-border px-1.5 py-0.5 text-[10.5px] hover:bg-secondary cursor-pointer"
+                  >
+                    <Upload size={11} />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleExportBson('files')}
+                    title="Export files.bson"
+                    className="rounded border border-border px-1.5 py-0.5 text-[10.5px] hover:bg-secondary cursor-pointer"
+                  >
+                    <Download size={11} />
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
+      </aside>
+
       {activeTab === 'home' ? (
-        <div className="flex h-full w-full flex-col bg-linear-to-b from-white via-slate-50/60 to-slate-100/70">
+        <div className="flex h-full min-w-0 flex-1 flex-col bg-linear-to-b from-white via-slate-50/60 to-slate-100/70">
           {/* Top-right subtle status bar */}
           <header className="flex items-center justify-end gap-2 px-6 py-4">
             {syncStatus.role === 'admin' && (
@@ -1276,8 +1703,8 @@ export function App() {
             </button>
           </header>
 
-          {/* Centered Google-style search hero */}
-          <main className="flex flex-1 flex-col items-center justify-center overflow-y-auto px-6 pb-16">
+          {/* Centered Google-style search hero (clean, no buttons below) */}
+          <main className="flex flex-1 flex-col items-center justify-center overflow-y-auto px-6 pb-20">
             <div className="flex w-full max-w-3xl flex-col items-center">
               {/* Logo & Title */}
               <div className="mb-8 flex flex-col items-center gap-2.5 text-center">
@@ -1405,418 +1832,10 @@ export function App() {
                   </Card>
                 )}
               </form>
-
-              {/* Customizable Function Buttons Below Search */}
-              <div className="mt-8 grid w-full grid-cols-3 gap-2.5 sm:grid-cols-5">
-                {homeButtons
-                  .filter((b) => b.visible)
-                  .map((b) => {
-                    const cfg = homeButtonConfig[b.id];
-                    return (
-                      <button
-                        key={b.id}
-                        type="button"
-                        onClick={cfg.onClick}
-                        className="group flex flex-col items-center gap-2 rounded-2xl border border-border bg-card p-3.5 text-center shadow-xs transition-all hover:border-primary/50 hover:shadow-md cursor-pointer"
-                      >
-                        <div
-                          className={cn(
-                            'flex h-10 w-10 items-center justify-center rounded-xl',
-                            cfg.iconBg
-                          )}
-                        >
-                          {cfg.icon}
-                        </div>
-                        <span className="text-xs font-semibold text-foreground">
-                          {cfg.label}
-                        </span>
-                        <span className="text-[11px] text-muted-foreground">
-                          {cfg.subtitle}
-                        </span>
-                      </button>
-                    );
-                  })}
-              </div>
-
-              <button
-                type="button"
-                onClick={() => setCustomizeHomeOpen(true)}
-                className="mt-4 inline-flex items-center gap-1.5 rounded-full border border-border bg-card px-3.5 py-1.5 text-xs font-medium text-muted-foreground shadow-xs transition-colors hover:bg-secondary hover:text-foreground cursor-pointer"
-              >
-                <SlidersHorizontal size={13} />
-                Customize buttons
-              </button>
             </div>
           </main>
-
-          {/* Subtle Bottom Footer */}
-          <footer className="flex flex-wrap items-center justify-between gap-4 border-t border-border bg-card px-6 py-2.5 text-xs text-muted-foreground">
-            <div className="flex flex-wrap items-center gap-4">
-              <span>
-                <strong className="text-foreground">blueprint.bson:</strong>{' '}
-                {storageInfo ? formatBytes(storageInfo.blueprint.sizeBytes) : '—'}
-              </span>
-              <span>
-                <strong className="text-foreground">files.bson:</strong>{' '}
-                {storageInfo ? formatBytes(storageInfo.files.sizeBytes) : '—'}
-              </span>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-4">
-              <div className="flex items-center gap-2">
-                <span>Start on Boot</span>
-                <Switch
-                  checked={appSettings.autoStartOnBoot}
-                  onCheckedChange={handleToggleAutoStart}
-                />
-              </div>
-              <div className="flex items-center gap-2">
-                <span>Keep in Tray</span>
-                <Switch
-                  checked={appSettings.runInBackground}
-                  onCheckedChange={handleToggleBackground}
-                  activeClassName="bg-emerald-600"
-                />
-              </div>
-            </div>
-          </footer>
         </div>
       ) : (
-        <>
-      {/* Sidebar */}
-      <aside className="flex w-64 shrink-0 flex-col gap-5 border-r border-border bg-card px-3.5 py-4">
-        <button
-          type="button"
-          onClick={() => setActiveTab('home')}
-          className="flex items-center gap-3 rounded-lg px-1.5 py-1 text-left transition-colors hover:bg-secondary cursor-pointer"
-          title="Back to Home Search"
-        >
-          <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-primary text-primary-foreground shadow-sm">
-            <MapPin size={19} />
-          </div>
-          <div>
-            <h1 className="text-base font-bold leading-tight tracking-tight">FileMap</h1>
-            <span className="text-[11.5px] text-muted-foreground">
-              Office File Locator
-            </span>
-          </div>
-        </button>
-
-        <nav className="flex flex-col gap-1">
-          <button
-            type="button"
-            onClick={() => setActiveTab('home')}
-            className="flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-medium text-slate-600 transition-colors hover:bg-secondary hover:text-foreground cursor-pointer"
-          >
-            <Home size={16} />
-            <span>Home</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setActiveTab('files')}
-            className={cn(
-              'flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-medium transition-colors cursor-pointer',
-              activeTab === 'files'
-                ? 'bg-accent font-semibold text-accent-foreground'
-                : 'text-slate-600 hover:bg-secondary hover:text-foreground'
-            )}
-          >
-            <FileText size={16} />
-            <span>Find Files</span>
-            <span className="ml-auto rounded-full bg-secondary px-2 py-0.5 text-[11px] font-semibold text-slate-600">
-              {stats.totalFiles}
-            </span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setActiveTab('map')}
-            className={cn(
-              'flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-medium transition-colors cursor-pointer',
-              activeTab === 'map'
-                ? 'bg-accent font-semibold text-accent-foreground'
-                : 'text-slate-600 hover:bg-secondary hover:text-foreground'
-            )}
-          >
-            <FolderTree size={16} />
-            <span>Office Places</span>
-            <span className="ml-auto rounded-full bg-secondary px-2 py-0.5 text-[11px] font-semibold text-slate-600">
-              {stats.totalLocations}
-            </span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setActiveTab('blueprint')}
-            className={cn(
-              'flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-medium transition-colors cursor-pointer',
-              activeTab === 'blueprint'
-                ? 'bg-accent font-semibold text-accent-foreground'
-                : 'text-slate-600 hover:bg-secondary hover:text-foreground'
-            )}
-          >
-            <LayoutTemplate size={16} />
-            <span>Office Blueprint</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setActiveTab('checked_out')}
-            className={cn(
-              'flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-medium transition-colors cursor-pointer',
-              activeTab === 'checked_out'
-                ? 'bg-accent font-semibold text-accent-foreground'
-                : 'text-slate-600 hover:bg-secondary hover:text-foreground'
-            )}
-          >
-            <UserCheck size={16} />
-            <span>Taken Out</span>
-            {stats.checkedOut > 0 && (
-              <span className="ml-auto rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-semibold text-amber-800">
-                {stats.checkedOut}
-              </span>
-            )}
-          </button>
-
-          <button
-            type="button"
-            onClick={() => setActiveTab('backup')}
-            className={cn(
-              'flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-medium transition-colors cursor-pointer',
-              activeTab === 'backup'
-                ? 'bg-accent font-semibold text-accent-foreground'
-                : 'text-slate-600 hover:bg-secondary hover:text-foreground'
-            )}
-          >
-            <HardDriveUpload size={16} />
-            <span>Backup</span>
-          </button>
-        </nav>
-
-        {categoriesInUse.length > 0 && activeTab === 'files' && (
-          <div className="flex-1 overflow-y-auto border-t border-slate-100 pt-3">
-            <div className="px-2 pb-2 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-              Categories
-            </div>
-            <div className="flex flex-col gap-0.5">
-              <button
-                type="button"
-                onClick={() => setCategoryFilter('all')}
-                className={cn(
-                  'rounded-md px-2.5 py-1.5 text-left text-[13px] transition-colors cursor-pointer',
-                  categoryFilter === 'all'
-                    ? 'bg-secondary font-semibold text-foreground'
-                    : 'text-slate-600 hover:bg-slate-50 hover:text-foreground'
-                )}
-              >
-                All Categories
-              </button>
-              {categoriesInUse.map((cat) => (
-                <button
-                  key={cat}
-                  type="button"
-                  onClick={() => setCategoryFilter(cat)}
-                  className={cn(
-                    'rounded-md px-2.5 py-1.5 text-left text-[13px] transition-colors cursor-pointer',
-                    categoryFilter === cat
-                      ? 'bg-secondary font-semibold text-foreground'
-                      : 'text-slate-600 hover:bg-slate-50 hover:text-foreground'
-                  )}
-                >
-                  {cat}
-                </button>
-              ))}
-            </div>
-          </div>
-        )}
-
-        {/* Admin / Employee Sync Card */}
-        <div className="mt-auto flex flex-col gap-2">
-          <div className="rounded-xl border border-border bg-slate-50 p-3">
-            <div className="flex items-center justify-between gap-2 text-xs font-semibold text-slate-700">
-              <span className="inline-flex items-center gap-1.5">
-                {syncStatus.role === 'admin' ? (
-                  <Server size={14} className="text-emerald-600" />
-                ) : syncStatus.role === 'employee' && !syncStatus.adminOnline ? (
-                  <WifiOff size={14} className="text-amber-600" />
-                ) : (
-                  <Wifi size={14} className="text-primary" />
-                )}
-                {syncStatus.role === 'admin'
-                  ? 'Admin Server'
-                  : syncStatus.role === 'employee'
-                  ? 'Employee Sync'
-                  : 'Local Mode'}
-              </span>
-              <button
-                type="button"
-                onClick={() => setSyncModalOpen(true)}
-                className="rounded px-1.5 py-0.5 text-[11px] font-medium text-primary hover:bg-primary/10 cursor-pointer"
-              >
-                Setup
-              </button>
-            </div>
-
-            {syncStatus.role === 'admin' && (
-              <div className="mt-1.5 flex flex-col gap-1.5">
-                <p className="truncate text-[11px] text-emerald-700">
-                  IP: {syncStatus.localIps[0] ?? 'localhost'}:{syncStatus.port}
-                </p>
-                <button
-                  type="button"
-                  onClick={() => setConnectedIpsOpen(true)}
-                  className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-2 py-1 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-100 cursor-pointer"
-                >
-                  <Users size={12} />
-                  Connected IPs ({syncStatus.connectedClients?.length ?? 0})
-                </button>
-              </div>
-            )}
-
-            {syncStatus.role === 'employee' && (
-              <div className="mt-1.5 flex flex-col gap-1.5">
-                <div className="flex items-center justify-between text-[11px]">
-                  <span
-                    className={
-                      syncStatus.adminOnline ? 'text-emerald-700' : 'text-amber-700'
-                    }
-                  >
-                    {syncStatus.adminOnline ? 'Admin Online' : 'Admin Offline'}
-                  </span>
-                  {syncStatus.pendingCount > 0 && (
-                    <span className="rounded bg-amber-100 px-1.5 py-0.5 text-[10px] font-bold text-amber-800">
-                      {syncStatus.pendingCount} queued
-                    </span>
-                  )}
-                </div>
-                <div className="grid grid-cols-2 gap-1">
-                  <button
-                    type="button"
-                    onClick={handleDownloadFromAdmin}
-                    className="inline-flex items-center justify-center gap-1 rounded border border-border bg-card px-1.5 py-1 text-[10.5px] font-medium hover:bg-secondary cursor-pointer"
-                  >
-                    <Download size={11} />
-                    Pull BSON
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleSyncNow}
-                    className="inline-flex items-center justify-center gap-1 rounded border border-border bg-card px-1.5 py-1 text-[10.5px] font-medium hover:bg-secondary cursor-pointer"
-                  >
-                    <RefreshCw size={11} />
-                    Sync
-                  </button>
-                </div>
-              </div>
-            )}
-          </div>
-
-          {/* Background & Auto-Start Switches */}
-          <div className="flex flex-col gap-2 rounded-xl border border-border bg-slate-50 p-3">
-            <div className="flex items-center justify-between gap-2">
-              <span className="inline-flex items-center gap-1.5 text-[11.5px] font-semibold text-slate-700">
-                <Power
-                  size={13}
-                  className={
-                    appSettings.autoStartOnBoot ? 'text-primary' : 'text-slate-400'
-                  }
-                />
-                Start on Boot
-              </span>
-              <Switch
-                checked={appSettings.autoStartOnBoot}
-                onCheckedChange={handleToggleAutoStart}
-              />
-            </div>
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[11px] text-muted-foreground">
-                Keep in Tray on Close
-              </span>
-              <Switch
-                checked={appSettings.runInBackground}
-                onCheckedChange={handleToggleBackground}
-                activeClassName="bg-emerald-600"
-              />
-            </div>
-          </div>
-
-          {/* Separate BSON Storage Card */}
-          <div className="flex flex-col gap-2 rounded-xl border border-border bg-slate-50 p-3">
-          <div className="flex items-center justify-between text-xs font-semibold text-slate-700">
-            <span className="inline-flex items-center gap-1.5">
-              <HardDrive size={14} className="text-primary" />
-              BSON Files
-            </span>
-            <button
-              type="button"
-              onClick={() => window.fileMapApi.openDataFolder()}
-              title={storageInfo?.folderPath ?? 'Open BSON folder'}
-              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-primary hover:bg-primary/10 cursor-pointer"
-            >
-              <FolderOpen size={12} />
-              Folder
-            </button>
-          </div>
-
-          <div className="flex items-center justify-between rounded-lg border border-border bg-card px-2 py-1.5 text-[11px]">
-            <div className="min-w-0">
-              <div className="font-semibold text-foreground">blueprint.bson</div>
-              <div className="text-[10px] text-muted-foreground">
-                {storageInfo ? formatBytes(storageInfo.blueprint.sizeBytes) : '—'}
-              </div>
-            </div>
-            <div className="flex gap-1">
-              <button
-                type="button"
-                onClick={() => handleImportBson('blueprint')}
-                title="Import blueprint.bson"
-                className="rounded border border-border px-1.5 py-0.5 text-[10.5px] hover:bg-secondary cursor-pointer"
-              >
-                <Upload size={11} />
-              </button>
-              <button
-                type="button"
-                onClick={() => handleExportBson('blueprint')}
-                title="Export blueprint.bson"
-                className="rounded border border-border px-1.5 py-0.5 text-[10.5px] hover:bg-secondary cursor-pointer"
-              >
-                <Download size={11} />
-              </button>
-            </div>
-          </div>
-
-          <div className="flex items-center justify-between rounded-lg border border-border bg-card px-2 py-1.5 text-[11px]">
-            <div className="min-w-0">
-              <div className="font-semibold text-foreground">files.bson</div>
-              <div className="text-[10px] text-muted-foreground">
-                {storageInfo ? formatBytes(storageInfo.files.sizeBytes) : '—'}
-              </div>
-            </div>
-            <div className="flex gap-1">
-              <button
-                type="button"
-                onClick={() => handleImportBson('files')}
-                title="Import files.bson"
-                className="rounded border border-border px-1.5 py-0.5 text-[10.5px] hover:bg-secondary cursor-pointer"
-              >
-                <Upload size={11} />
-              </button>
-              <button
-                type="button"
-                onClick={() => handleExportBson('files')}
-                title="Export files.bson"
-                className="rounded border border-border px-1.5 py-0.5 text-[10.5px] hover:bg-secondary cursor-pointer"
-              >
-                <Download size={11} />
-              </button>
-            </div>
-          </div>
-        </div>
-        </div>
-      </aside>
-
-      {/* Main Content */}
       <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
         <header className="flex flex-wrap items-center justify-between gap-3 border-b border-border bg-card px-6 py-3.5">
           <div className="flex flex-1 flex-wrap items-center gap-2.5">
@@ -2272,7 +2291,6 @@ export function App() {
           </section>
         )}
       </main>
-        </>
       )}
 
       {locationModal.open && (
