@@ -125,6 +125,15 @@ export interface BackupData {
   items: BackupItem[];
 }
 
+export interface BackupProgress {
+  itemId: string;
+  itemName: string;
+  mode: 'upload' | 'download' | 'backup';
+  doneFiles: number;
+  totalFiles: number;
+  percent: number;
+}
+
 export type SyncOperation =
   | { id: string; timestamp: string; type: 'upsert_file'; file: OfficeFile }
   | { id: string; timestamp: string; type: 'delete_file'; fileId: string }
@@ -178,8 +187,10 @@ export interface FileMapApi {
   removeBackupItem: (id: string) => Promise<BackupData>;
   runBackupItem: (id: string) => Promise<{ data: BackupData; ok: boolean; error?: string }>;
   runBackupAll: () => Promise<{ data: BackupData; successCount: number; failCount: number }>;
+  downloadBackupItem: (id: string) => Promise<{ ok: boolean; canceled?: boolean; savedPath?: string; error?: string }>;
   openBackupDestination: () => Promise<void>;
   onBackupUpdated: (cb: (backup: BackupData) => void) => () => void;
+  onBackupProgress: (cb: (progress: BackupProgress | null) => void) => () => void;
 }
 
 declare global {

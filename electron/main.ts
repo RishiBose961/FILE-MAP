@@ -1,5 +1,6 @@
 import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, shell, Tray } from 'electron';
 import fs from 'node:fs/promises';
+import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as XLSX from 'xlsx';
@@ -46,6 +47,9 @@ function getSyncManager(): SyncManager {
       },
       onBackupUpdated: (backup) => {
         win?.webContents.send('filemap:backup-updated', backup)
+      },
+      onBackupProgress: (progress) => {
+        win?.webContents.send('filemap:backup-progress', progress)
       },
       onStatusChanged: (status) => {
         win?.webContents.send('filemap:sync-status-changed', status)
@@ -176,6 +180,7 @@ function registerIpcHandlers() {
     const next = { ...current, items: [...current.items, ...added] }
     await getStore().saveBackupData(next)
     if (added.length > 0) {
+      await getSyncManager().refreshBackupWatchers()
       await getSyncManager().enqueueOperation({
         id: `op_${Date.now().toString(36)}`,
         timestamp: new Date().toISOString(),
@@ -220,6 +225,7 @@ function registerIpcHandlers() {
     const next = { ...current, items: [...current.items, ...added] }
     await getStore().saveBackupData(next)
     if (added.length > 0) {
+      await getSyncManager().refreshBackupWatchers()
       await getSyncManager().enqueueOperation({
         id: `op_${Date.now().toString(36)}`,
         timestamp: new Date().toISOString(),
@@ -237,6 +243,7 @@ function registerIpcHandlers() {
       items: current.items.filter((i) => i.id !== id),
     }
     await getStore().saveBackupData(next)
+    await getSyncManager().refreshBackupWatchers()
     await getSyncManager().enqueueOperation({
       id: `op_${Date.now().toString(36)}`,
       timestamp: new Date().toISOString(),
@@ -250,9 +257,26 @@ function registerIpcHandlers() {
     if (!destinationPath) {
       return { ...item, backedUp: false, lastError: 'Please select a backup location first.' }
     }
+    const targetPath = path.join(destinationPath, item.name)
+    if (!existsSync(item.sourcePath)) {
+      if (existsSync(targetPath)) {
+        return {
+          ...item,
+          backedUp: true,
+          lastBackedUpAt: item.lastBackedUpAt ?? new Date().toISOString(),
+          backupTargetPath: targetPath,
+          lastError: null,
+        }
+      }
+      return {
+        ...item,
+        backedUp: item.backedUp,
+        lastError:
+          'Waiting for Employee PC to upload this file (keep Employee app open & connected).',
+      }
+    }
     try {
       await fs.mkdir(destinationPath, { recursive: true })
-      const targetPath = path.join(destinationPath, item.name)
       await fs.cp(item.sourcePath, targetPath, { recursive: true, force: true })
       return {
         ...item,
@@ -271,6 +295,11 @@ function registerIpcHandlers() {
   }
 
   ipcMain.handle('filemap:backup-run-item', async (_event, id: string) => {
+    const syncStatus = await getSyncManager().getStatus()
+    if (syncStatus.role === 'employee') {
+      return getSyncManager().forceUploadItem(id)
+    }
+
     const current = await getStore().loadBackupData()
     let updatedItem: BackupItem | undefined
     const items = await Promise.all(
@@ -315,6 +344,76 @@ function registerIpcHandlers() {
       backup: next,
     })
     return { data: next, successCount, failCount }
+  })
+
+  ipcMain.handle('filemap:backup-download-item', async (_event, id: string) => {
+    const current = await getStore().loadBackupData()
+    const item = current.items.find((i) => i.id === id)
+    if (!item) {
+      return { ok: false, error: 'Backup item not found.' }
+    }
+
+    const targetWin = win ?? BrowserWindow.getFocusedWindow()
+    const options: Electron.OpenDialogOptions = {
+      title: `Save "${item.name}" To Folder`,
+      properties: ['openDirectory', 'createDirectory'],
+    }
+    const result = targetWin
+      ? await dialog.showOpenDialog(targetWin, options)
+      : await dialog.showOpenDialog(options)
+    if (result.canceled || result.filePaths.length === 0) {
+      return { ok: false, canceled: true }
+    }
+    const saveDir = result.filePaths[0]
+    const syncStatus = await getSyncManager().getStatus()
+
+    if (syncStatus.role === 'employee') {
+      return getSyncManager().downloadBackupItemFromAdmin(item, saveDir)
+    }
+
+    // Admin / Standalone: copy from backup destination (or sourcePath fallback)
+    const srcPath =
+      item.backupTargetPath && existsSync(item.backupTargetPath)
+        ? item.backupTargetPath
+        : current.destinationPath &&
+          existsSync(path.join(current.destinationPath, item.name))
+        ? path.join(current.destinationPath, item.name)
+        : item.sourcePath
+
+    if (!existsSync(srcPath)) {
+      return { ok: false, error: 'Backed up file or folder not found on disk.' }
+    }
+
+    try {
+      win?.webContents.send('filemap:backup-progress', {
+        itemId: item.id,
+        itemName: item.name,
+        mode: 'download',
+        doneFiles: 0,
+        totalFiles: 1,
+        percent: 25,
+      })
+      const targetPath = path.join(saveDir, item.name)
+      await fs.cp(srcPath, targetPath, { recursive: true, force: true })
+      win?.webContents.send('filemap:backup-progress', {
+        itemId: item.id,
+        itemName: item.name,
+        mode: 'download',
+        doneFiles: 1,
+        totalFiles: 1,
+        percent: 100,
+      })
+      return { ok: true, savedPath: targetPath }
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Download failed',
+      }
+    } finally {
+      setTimeout(() => {
+        win?.webContents.send('filemap:backup-progress', null)
+      }, 400)
+    }
   })
 
   ipcMain.handle('filemap:backup-open-dest', async () => {

@@ -3,6 +3,7 @@ import {
   AlertCircle,
   CheckCircle2,
   Clock,
+  Download,
   FileText,
   Folder,
   FolderOpen,
@@ -11,7 +12,7 @@ import {
   RefreshCw,
   Trash2,
 } from 'lucide-react';
-import type { BackupData, SyncRole } from '../types';
+import type { BackupData, BackupProgress, SyncRole } from '../types';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Card } from '@/components/ui/card';
@@ -51,6 +52,7 @@ export function BackupPage({ role, onNotify }: BackupPageProps) {
   });
   const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState<string | 'all' | null>(null);
+  const [progress, setProgress] = useState<BackupProgress | null>(null);
 
   useEffect(() => {
     let mounted = true;
@@ -65,9 +67,13 @@ export function BackupPage({ role, onNotify }: BackupPageProps) {
     const unsub = window.fileMapApi.onBackupUpdated((updated) => {
       if (mounted) setBackup(updated);
     });
+    const unsubProgress = window.fileMapApi.onBackupProgress((p) => {
+      if (mounted) setProgress(p);
+    });
     return () => {
       mounted = false;
       unsub();
+      unsubProgress();
     };
   }, []);
 
@@ -96,7 +102,7 @@ export function BackupPage({ role, onNotify }: BackupPageProps) {
   };
 
   const handleRunItem = async (id: string, name: string) => {
-    if (!backup.destinationPath) {
+    if (!isEmployee && !backup.destinationPath) {
       onNotify('Please select a backup location first');
       return;
     }
@@ -104,8 +110,11 @@ export function BackupPage({ role, onNotify }: BackupPageProps) {
     try {
       const res = await window.fileMapApi.runBackupItem(id);
       setBackup(res.data);
-      if (res.ok) onNotify(`Backed up "${name}"`);
-      else onNotify(res.error ?? `Failed to backup "${name}"`);
+      if (res.ok) {
+        onNotify(isEmployee ? `Synced "${name}" to Admin` : `Backed up "${name}"`);
+      } else {
+        onNotify(res.error ?? `Failed to sync "${name}"`);
+      }
     } finally {
       setBusyId(null);
     }
@@ -125,6 +134,21 @@ export function BackupPage({ role, onNotify }: BackupPageProps) {
         onNotify(`Backed up all ${res.successCount} items`);
       } else {
         onNotify(`Backed up ${res.successCount}, failed ${res.failCount}`);
+      }
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleDownloadItem = async (id: string, name: string) => {
+    setBusyId(id);
+    try {
+      const res = await window.fileMapApi.downloadBackupItem(id);
+      if (res.canceled) return;
+      if (res.ok) {
+        onNotify(`Downloaded "${name}" to ${res.savedPath}`);
+      } else {
+        onNotify(res.error ?? `Failed to download "${name}"`);
       }
     } finally {
       setBusyId(null);
@@ -162,7 +186,7 @@ export function BackupPage({ role, onNotify }: BackupPageProps) {
             <Plus size={14} />
             Add Folders
           </Button>
-          {!isEmployee && (
+          {!isEmployee ? (
             <Button
               type="button"
               size="sm"
@@ -171,6 +195,26 @@ export function BackupPage({ role, onNotify }: BackupPageProps) {
             >
               <HardDriveUpload size={14} />
               {busyId === 'all' ? 'Backing Up...' : 'Backup All'}
+            </Button>
+          ) : (
+            <Button
+              type="button"
+              size="sm"
+              disabled={busyId !== null || backup.items.length === 0}
+              onClick={async () => {
+                setBusyId('all');
+                try {
+                  const res = await window.fileMapApi.syncNow();
+                  onNotify(
+                    res.ok ? 'Synced & uploaded pending backups to Admin' : res.error ?? 'Admin is offline'
+                  );
+                } finally {
+                  setBusyId(null);
+                }
+              }}
+            >
+              <HardDriveUpload size={14} />
+              {busyId === 'all' ? 'Uploading...' : 'Upload to Admin'}
             </Button>
           )}
         </div>
@@ -221,6 +265,31 @@ export function BackupPage({ role, onNotify }: BackupPageProps) {
               <Folder size={14} />
               {backup.destinationPath ? 'Change Location' : 'Select Location'}
             </Button>
+          </div>
+        </Card>
+      )}
+
+      {/* Live Upload / Download / Backup Progress Bar */}
+      {progress && (
+        <Card className="mb-4 border-primary/40 bg-accent/40 p-4">
+          <div className="mb-2 flex items-center justify-between text-xs font-semibold">
+            <span className="text-foreground">
+              {progress.mode === 'upload'
+                ? 'Uploading to Admin:'
+                : progress.mode === 'download'
+                ? 'Downloading:'
+                : 'Backing up:'}{' '}
+              <span className="text-primary">{progress.itemName}</span>
+            </span>
+            <span className="text-muted-foreground">
+              {progress.doneFiles} / {progress.totalFiles} files ({progress.percent}%)
+            </span>
+          </div>
+          <div className="h-2.5 w-full overflow-hidden rounded-full bg-slate-200">
+            <div
+              className="h-full rounded-full bg-primary transition-all duration-200"
+              style={{ width: `${Math.min(100, Math.max(0, progress.percent))}%` }}
+            />
           </div>
         </Card>
       )}
@@ -349,18 +418,32 @@ export function BackupPage({ role, onNotify }: BackupPageProps) {
 
                     <TableCell className="text-right whitespace-nowrap">
                       <div className="inline-flex items-center gap-1.5">
-                        {!isEmployee && (
-                          <Button
-                            type="button"
-                            size="xs"
-                            variant="outline"
-                            disabled={isBusy || !backup.destinationPath}
-                            onClick={() => handleRunItem(item.id, item.name)}
-                          >
-                            <RefreshCw size={12} className={cn(isBusy && 'animate-spin')} />
-                            {item.backedUp ? 'Re-backup' : 'Backup'}
-                          </Button>
-                        )}
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="outline"
+                          disabled={isBusy || (!item.backedUp && isEmployee)}
+                          onClick={() => handleDownloadItem(item.id, item.name)}
+                          title="Download this backup file or folder"
+                        >
+                          <Download size={12} />
+                          Download
+                        </Button>
+                        <Button
+                          type="button"
+                          size="xs"
+                          variant="outline"
+                          disabled={isBusy || (!isEmployee && !backup.destinationPath)}
+                          onClick={() => handleRunItem(item.id, item.name)}
+                          title={isEmployee ? 'Sync changes to Admin now' : 'Backup this item'}
+                        >
+                          <RefreshCw size={12} className={cn(isBusy && 'animate-spin')} />
+                          {isEmployee
+                            ? 'Sync'
+                            : item.backedUp
+                            ? 'Re-backup'
+                            : 'Backup'}
+                        </Button>
                         <Button
                           type="button"
                           size="xs"
