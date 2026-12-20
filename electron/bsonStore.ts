@@ -440,7 +440,13 @@ export class BsonStore {
         locations = op.locations.map(normalizeLocation).filter((l) => l.id);
         bpChanged = true;
       } else if (op.type === 'replace_backup' && op.backup) {
-        await this.saveBackupData(op.backup);
+        const existingBackup = await this.loadBackupData();
+        // Preserve Admin's destination path so Employees can never overwrite it
+        const destinationPath = existingBackup.destinationPath || op.backup.destinationPath || '';
+        await this.saveBackupData({
+          destinationPath,
+          items: Array.isArray(op.backup.items) ? op.backup.items : existingBackup.items,
+        });
       }
     }
 

@@ -32,6 +32,7 @@ import {
   Trash2,
   Upload,
   UserCheck,
+  Users,
   Wifi,
   WifiOff,
 } from 'lucide-react';
@@ -182,6 +183,7 @@ export function App() {
   const [excelModalOpen, setExcelModalOpen] = useState(false);
   const [bulkPlaceOpen, setBulkPlaceOpen] = useState(false);
   const [syncModalOpen, setSyncModalOpen] = useState(false);
+  const [connectedIpsOpen, setConnectedIpsOpen] = useState(false);
   const [customizeHomeOpen, setCustomizeHomeOpen] = useState(false);
   const [homeButtons, setHomeButtons] = useState<HomeButtonPref[]>(() => {
     try {
@@ -1242,6 +1244,16 @@ export function App() {
         <div className="flex h-full w-full flex-col bg-linear-to-b from-white via-slate-50/60 to-slate-100/70">
           {/* Top-right subtle status bar */}
           <header className="flex items-center justify-end gap-2 px-6 py-4">
+            {syncStatus.role === 'admin' && (
+              <button
+                type="button"
+                onClick={() => setConnectedIpsOpen(true)}
+                className="inline-flex items-center gap-1.5 rounded-full border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-semibold text-emerald-800 shadow-xs transition-colors hover:bg-emerald-100 cursor-pointer"
+              >
+                <Users size={13} />
+                Connected IPs ({syncStatus.connectedClients?.length ?? 0})
+              </button>
+            )}
             <button
               type="button"
               onClick={() => setSyncModalOpen(true)}
@@ -1647,9 +1659,19 @@ export function App() {
             </div>
 
             {syncStatus.role === 'admin' && (
-              <p className="mt-1 truncate text-[11px] text-emerald-700">
-                IP: {syncStatus.localIps[0] ?? 'localhost'}:{syncStatus.port}
-              </p>
+              <div className="mt-1.5 flex flex-col gap-1.5">
+                <p className="truncate text-[11px] text-emerald-700">
+                  IP: {syncStatus.localIps[0] ?? 'localhost'}:{syncStatus.port}
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setConnectedIpsOpen(true)}
+                  className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-2 py-1 text-[11px] font-semibold text-emerald-800 hover:bg-emerald-100 cursor-pointer"
+                >
+                  <Users size={12} />
+                  Connected IPs ({syncStatus.connectedClients?.length ?? 0})
+                </button>
+              </div>
             )}
 
             {syncStatus.role === 'employee' && (
@@ -1889,7 +1911,7 @@ export function App() {
         </header>
 
         {activeTab === 'backup' ? (
-          <BackupPage onNotify={showToast} />
+          <BackupPage role={syncStatus.role} onNotify={showToast} />
         ) : activeTab === 'blueprint' ? (
           <OfficeBlueprint
             locations={data.locations}
@@ -2309,6 +2331,59 @@ export function App() {
           onSyncNow={handleSyncNow}
           onClose={() => setSyncModalOpen(false)}
         />
+      )}
+
+      {connectedIpsOpen && (
+        <Dialog open onOpenChange={(open) => !open && setConnectedIpsOpen(false)}>
+          <DialogContent className="max-w-md" onClose={() => setConnectedIpsOpen(false)}>
+            <DialogHeader>
+              <DialogTitle className="flex items-center gap-2">
+                <Users size={18} className="text-emerald-600" />
+                Connected Employee IPs ({syncStatus.connectedClients?.length ?? 0})
+              </DialogTitle>
+              <DialogDescription>
+                All employee devices that have connected to this Admin server.
+              </DialogDescription>
+            </DialogHeader>
+
+            {(syncStatus.connectedClients ?? []).length === 0 ? (
+              <div className="rounded-xl border border-dashed border-border p-6 text-center text-xs text-muted-foreground">
+                No employee PCs connected yet. Share your IP:{' '}
+                <strong className="text-foreground">
+                  {syncStatus.localIps[0] ?? 'localhost'}:{syncStatus.port}
+                </strong>
+              </div>
+            ) : (
+              <div className="flex max-h-72 flex-col gap-2 overflow-y-auto">
+                {(syncStatus.connectedClients ?? []).map((client) => (
+                  <div
+                    key={client.ip}
+                    className="flex items-center justify-between rounded-xl border border-border bg-slate-50 px-3 py-2.5 text-xs"
+                  >
+                    <div>
+                      <div className="font-bold text-foreground">{client.ip}</div>
+                      <div className="text-[11px] text-muted-foreground">
+                        {client.lastAction}
+                      </div>
+                    </div>
+                    <Badge variant="success">
+                      {new Date(client.lastSeenAt).toLocaleTimeString([], {
+                        hour: '2-digit',
+                        minute: '2-digit',
+                      })}
+                    </Badge>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <div className="mt-4 flex justify-end">
+              <Button size="sm" onClick={() => setConnectedIpsOpen(false)}>
+                Close
+              </Button>
+            </div>
+          </DialogContent>
+        </Dialog>
       )}
 
       {customizeHomeOpen && (

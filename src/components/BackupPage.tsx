@@ -11,7 +11,7 @@ import {
   RefreshCw,
   Trash2,
 } from 'lucide-react';
-import type { BackupData } from '../types';
+import type { BackupData, SyncRole } from '../types';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Card } from '@/components/ui/card';
@@ -26,6 +26,7 @@ import {
 import { cn } from '@/lib/utils';
 
 interface BackupPageProps {
+  role: SyncRole;
   onNotify: (msg: string) => void;
 }
 
@@ -42,7 +43,8 @@ function formatDateTime(iso: string | null): string {
   });
 }
 
-export function BackupPage({ onNotify }: BackupPageProps) {
+export function BackupPage({ role, onNotify }: BackupPageProps) {
+  const isEmployee = role === 'employee';
   const [backup, setBackup] = useState<BackupData>({
     destinationPath: '',
     items: [],
@@ -160,53 +162,68 @@ export function BackupPage({ onNotify }: BackupPageProps) {
             <Plus size={14} />
             Add Folders
           </Button>
-          <Button
-            type="button"
-            size="sm"
-            disabled={busyId !== null || backup.items.length === 0 || !backup.destinationPath}
-            onClick={handleRunAll}
-          >
-            <HardDriveUpload size={14} />
-            {busyId === 'all' ? 'Backing Up...' : 'Backup All'}
-          </Button>
-        </div>
-      </div>
-
-      {/* Backup Destination Card */}
-      <Card className="mb-5 flex flex-wrap items-center justify-between gap-4 border-slate-300 bg-slate-50/70 p-4">
-        <div className="min-w-0 flex-1">
-          <div className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-            Backup Location
-          </div>
-          {backup.destinationPath ? (
-            <div className="mt-1 truncate text-sm font-semibold text-foreground" title={backup.destinationPath}>
-              {backup.destinationPath}
-            </div>
-          ) : (
-            <div className="mt-1 text-sm font-medium text-amber-700">
-              No backup location selected yet — click &ldquo;Select Location&rdquo; to choose a folder or drive.
-            </div>
-          )}
-        </div>
-
-        <div className="flex items-center gap-2">
-          {backup.destinationPath && (
+          {!isEmployee && (
             <Button
               type="button"
               size="sm"
-              variant="outline"
-              onClick={() => window.fileMapApi.openBackupDestination()}
+              disabled={busyId !== null || backup.items.length === 0 || !backup.destinationPath}
+              onClick={handleRunAll}
             >
-              <FolderOpen size={14} />
-              Open Folder
+              <HardDriveUpload size={14} />
+              {busyId === 'all' ? 'Backing Up...' : 'Backup All'}
             </Button>
           )}
-          <Button type="button" size="sm" variant="outline" onClick={handleSelectDest}>
-            <Folder size={14} />
-            {backup.destinationPath ? 'Change Location' : 'Select Location'}
-          </Button>
         </div>
-      </Card>
+      </div>
+
+      {/* Backup Destination Card (Admin / Local only) */}
+      {isEmployee ? (
+        <Card className="mb-5 border-sky-200 bg-sky-50/70 p-4">
+          <div className="text-xs font-bold text-sky-900">
+            Employee Mode — Backup Location Managed by Admin
+          </div>
+          <p className="mt-1 text-xs text-sky-800">
+            You don&apos;t need to set a backup path here. Just add your files or folders
+            and they will sync to the Admin PC automatically when online. Only Admin
+            chooses the backup folder and runs the backup.
+          </p>
+        </Card>
+      ) : (
+        <Card className="mb-5 flex flex-wrap items-center justify-between gap-4 border-slate-300 bg-slate-50/70 p-4">
+          <div className="min-w-0 flex-1">
+            <div className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+              Backup Location
+            </div>
+            {backup.destinationPath ? (
+              <div className="mt-1 truncate text-sm font-semibold text-foreground" title={backup.destinationPath}>
+                {backup.destinationPath}
+              </div>
+            ) : (
+              <div className="mt-1 text-sm font-medium text-amber-700">
+                No backup location selected yet — click &ldquo;Select Location&rdquo; to choose a folder or drive.
+              </div>
+            )}
+          </div>
+
+          <div className="flex items-center gap-2">
+            {backup.destinationPath && (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                onClick={() => window.fileMapApi.openBackupDestination()}
+              >
+                <FolderOpen size={14} />
+                Open Folder
+              </Button>
+            )}
+            <Button type="button" size="sm" variant="outline" onClick={handleSelectDest}>
+              <Folder size={14} />
+              {backup.destinationPath ? 'Change Location' : 'Select Location'}
+            </Button>
+          </div>
+        </Card>
+      )}
 
       {/* Summary Pills */}
       {backup.items.length > 0 && (
@@ -332,16 +349,18 @@ export function BackupPage({ onNotify }: BackupPageProps) {
 
                     <TableCell className="text-right whitespace-nowrap">
                       <div className="inline-flex items-center gap-1.5">
-                        <Button
-                          type="button"
-                          size="xs"
-                          variant="outline"
-                          disabled={isBusy || !backup.destinationPath}
-                          onClick={() => handleRunItem(item.id, item.name)}
-                        >
-                          <RefreshCw size={12} className={cn(isBusy && 'animate-spin')} />
-                          {item.backedUp ? 'Re-backup' : 'Backup'}
-                        </Button>
+                        {!isEmployee && (
+                          <Button
+                            type="button"
+                            size="xs"
+                            variant="outline"
+                            disabled={isBusy || !backup.destinationPath}
+                            onClick={() => handleRunItem(item.id, item.name)}
+                          >
+                            <RefreshCw size={12} className={cn(isBusy && 'animate-spin')} />
+                            {item.backedUp ? 'Re-backup' : 'Backup'}
+                          </Button>
+                        )}
                         <Button
                           type="button"
                           size="xs"

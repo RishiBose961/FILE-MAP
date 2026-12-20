@@ -134,6 +134,12 @@ export type SyncOperation =
   | { id: string; timestamp: string; type: 'replace_blueprint'; locations: OfficeLocation[] }
   | { id: string; timestamp: string; type: 'replace_backup'; backup: BackupData };
 
+export interface ConnectedClient {
+  ip: string;
+  lastSeenAt: string;
+  lastAction: string;
+}
+
 export interface SyncStatus {
   role: SyncRole;
   adminIp: string;
@@ -144,6 +150,7 @@ export interface SyncStatus {
   pendingCount: number;
   lastSyncedAt: string | null;
   lastError: string | null;
+  connectedClients?: ConnectedClient[];
 }
 
 export interface FileMapApi {

@@ -4,6 +4,7 @@ import os from 'node:os';
 import type { BsonStore } from './bsonStore';
 import type {
   BackupData,
+  ConnectedClient,
   FileMapData,
   SyncConfig,
   SyncOperation,
@@ -43,6 +44,17 @@ export class SyncManager {
   private lastSyncedAt: string | null = null;
   private lastError: string | null = null;
   private syncing = false;
+  private readonly connectedClients = new Map<string, ConnectedClient>();
+
+  private recordClient(req: http.IncomingMessage, lastAction: string): void {
+    const rawIp = req.socket.remoteAddress ?? 'unknown';
+    const ip = rawIp.replace(/^::ffff:/, '');
+    this.connectedClients.set(ip, {
+      ip,
+      lastSeenAt: new Date().toISOString(),
+      lastAction,
+    });
+  }
 
   constructor(
     store: BsonStore,
@@ -80,6 +92,9 @@ export class SyncManager {
       pendingCount: queue.length,
       lastSyncedAt: this.lastSyncedAt,
       lastError: this.lastError,
+      connectedClients: Array.from(this.connectedClients.values()).sort((a, b) =>
+        b.lastSeenAt.localeCompare(a.lastSeenAt)
+      ),
     };
   }
 
@@ -145,6 +160,8 @@ export class SyncManager {
 
       try {
         if (req.method === 'GET' && url === '/api/ping') {
+          this.recordClient(req, 'Ping');
+          void this.emitStatus();
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(
             JSON.stringify({
@@ -157,6 +174,8 @@ export class SyncManager {
         }
 
         if (req.method === 'GET' && url === '/api/bson/blueprint') {
+          this.recordClient(req, 'Downloaded blueprint.bson');
+          void this.emitStatus();
           const buf = await this.store.readRawBson('blueprint');
           res.writeHead(200, {
             'Content-Type': 'application/octet-stream',
@@ -167,6 +186,8 @@ export class SyncManager {
         }
 
         if (req.method === 'GET' && url === '/api/bson/files') {
+          this.recordClient(req, 'Downloaded files.bson');
+          void this.emitStatus();
           const buf = await this.store.readRawBson('files');
           res.writeHead(200, {
             'Content-Type': 'application/octet-stream',
@@ -177,6 +198,7 @@ export class SyncManager {
         }
 
         if (req.method === 'POST' && url === '/api/sync') {
+          this.recordClient(req, 'Synced changes');
           const chunks: Buffer[] = [];
           for await (const chunk of req) {
             chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));

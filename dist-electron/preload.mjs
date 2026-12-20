@@ -1,1 +1,61 @@
-"use strict";const e=require("electron"),o={loadData:()=>e.ipcRenderer.invoke("filemap:load"),saveBlueprint:n=>e.ipcRenderer.invoke("filemap:save-blueprint",n),saveFiles:n=>e.ipcRenderer.invoke("filemap:save-files",n),exportBson:n=>e.ipcRenderer.invoke("filemap:export-bson",n),importBson:n=>e.ipcRenderer.invoke("filemap:import-bson",n),importExcel:()=>e.ipcRenderer.invoke("filemap:import-excel"),downloadSampleExcel:()=>e.ipcRenderer.invoke("filemap:download-sample-excel"),getStorageInfo:()=>e.ipcRenderer.invoke("filemap:storage-info"),openDataFolder:()=>e.ipcRenderer.invoke("filemap:open-data-folder"),getSyncStatus:()=>e.ipcRenderer.invoke("filemap:sync-status"),setSyncConfig:n=>e.ipcRenderer.invoke("filemap:set-sync-config",n),getAppSettings:()=>e.ipcRenderer.invoke("filemap:get-app-settings"),setAppSettings:n=>e.ipcRenderer.invoke("filemap:set-app-settings",n),downloadFromAdmin:()=>e.ipcRenderer.invoke("filemap:download-from-admin"),syncNow:()=>e.ipcRenderer.invoke("filemap:sync-now"),onDataUpdated:n=>{const i=(p,r)=>n(r);return e.ipcRenderer.on("filemap:data-updated",i),()=>e.ipcRenderer.off("filemap:data-updated",i)},onSyncStatusChanged:n=>{const i=(p,r)=>n(r);return e.ipcRenderer.on("filemap:sync-status-changed",i),()=>e.ipcRenderer.off("filemap:sync-status-changed",i)},loadBackupData:()=>e.ipcRenderer.invoke("filemap:backup-load"),selectBackupDestination:()=>e.ipcRenderer.invoke("filemap:backup-select-dest"),addBackupFiles:()=>e.ipcRenderer.invoke("filemap:backup-add-files"),addBackupFolders:()=>e.ipcRenderer.invoke("filemap:backup-add-folders"),removeBackupItem:n=>e.ipcRenderer.invoke("filemap:backup-remove-item",n),runBackupItem:n=>e.ipcRenderer.invoke("filemap:backup-run-item",n),runBackupAll:()=>e.ipcRenderer.invoke("filemap:backup-run-all"),openBackupDestination:()=>e.ipcRenderer.invoke("filemap:backup-open-dest"),onBackupUpdated:n=>{const i=(p,r)=>n(r);return e.ipcRenderer.on("filemap:backup-updated",i),()=>e.ipcRenderer.off("filemap:backup-updated",i)}};e.contextBridge.exposeInMainWorld("fileMapApi",o);e.contextBridge.exposeInMainWorld("ipcRenderer",{on(...n){const[i,p]=n;return e.ipcRenderer.on(i,(r,...a)=>p(r,...a))},off(...n){const[i,...p]=n;return e.ipcRenderer.off(i,...p)},send(...n){const[i,...p]=n;return e.ipcRenderer.send(i,...p)},invoke(...n){const[i,...p]=n;return e.ipcRenderer.invoke(i,...p)}});
+"use strict";
+const electron = require("electron");
+const fileMapApi = {
+  loadData: () => electron.ipcRenderer.invoke("filemap:load"),
+  saveBlueprint: (locations) => electron.ipcRenderer.invoke("filemap:save-blueprint", locations),
+  saveFiles: (files) => electron.ipcRenderer.invoke("filemap:save-files", files),
+  exportBson: (target) => electron.ipcRenderer.invoke("filemap:export-bson", target),
+  importBson: (target) => electron.ipcRenderer.invoke("filemap:import-bson", target),
+  importExcel: () => electron.ipcRenderer.invoke("filemap:import-excel"),
+  downloadSampleExcel: () => electron.ipcRenderer.invoke("filemap:download-sample-excel"),
+  getStorageInfo: () => electron.ipcRenderer.invoke("filemap:storage-info"),
+  openDataFolder: () => electron.ipcRenderer.invoke("filemap:open-data-folder"),
+  getSyncStatus: () => electron.ipcRenderer.invoke("filemap:sync-status"),
+  setSyncConfig: (config) => electron.ipcRenderer.invoke("filemap:set-sync-config", config),
+  getAppSettings: () => electron.ipcRenderer.invoke("filemap:get-app-settings"),
+  setAppSettings: (settings) => electron.ipcRenderer.invoke("filemap:set-app-settings", settings),
+  downloadFromAdmin: () => electron.ipcRenderer.invoke("filemap:download-from-admin"),
+  syncNow: () => electron.ipcRenderer.invoke("filemap:sync-now"),
+  onDataUpdated: (cb) => {
+    const listener = (_event, data) => cb(data);
+    electron.ipcRenderer.on("filemap:data-updated", listener);
+    return () => electron.ipcRenderer.off("filemap:data-updated", listener);
+  },
+  onSyncStatusChanged: (cb) => {
+    const listener = (_event, status) => cb(status);
+    electron.ipcRenderer.on("filemap:sync-status-changed", listener);
+    return () => electron.ipcRenderer.off("filemap:sync-status-changed", listener);
+  },
+  loadBackupData: () => electron.ipcRenderer.invoke("filemap:backup-load"),
+  selectBackupDestination: () => electron.ipcRenderer.invoke("filemap:backup-select-dest"),
+  addBackupFiles: () => electron.ipcRenderer.invoke("filemap:backup-add-files"),
+  addBackupFolders: () => electron.ipcRenderer.invoke("filemap:backup-add-folders"),
+  removeBackupItem: (id) => electron.ipcRenderer.invoke("filemap:backup-remove-item", id),
+  runBackupItem: (id) => electron.ipcRenderer.invoke("filemap:backup-run-item", id),
+  runBackupAll: () => electron.ipcRenderer.invoke("filemap:backup-run-all"),
+  openBackupDestination: () => electron.ipcRenderer.invoke("filemap:backup-open-dest"),
+  onBackupUpdated: (cb) => {
+    const listener = (_event, backup) => cb(backup);
+    electron.ipcRenderer.on("filemap:backup-updated", listener);
+    return () => electron.ipcRenderer.off("filemap:backup-updated", listener);
+  }
+};
+electron.contextBridge.exposeInMainWorld("fileMapApi", fileMapApi);
+electron.contextBridge.exposeInMainWorld("ipcRenderer", {
+  on(...args) {
+    const [channel, listener] = args;
+    return electron.ipcRenderer.on(channel, (event, ...args2) => listener(event, ...args2));
+  },
+  off(...args) {
+    const [channel, ...omit] = args;
+    return electron.ipcRenderer.off(channel, ...omit);
+  },
+  send(...args) {
+    const [channel, ...omit] = args;
+    return electron.ipcRenderer.send(channel, ...omit);
+  },
+  invoke(...args) {
+    const [channel, ...omit] = args;
+    return electron.ipcRenderer.invoke(channel, ...omit);
+  }
+});

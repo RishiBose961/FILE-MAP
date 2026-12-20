@@ -175,6 +175,31 @@ export function SyncModal({
                   <span className="text-muted-foreground">No LAN IP detected</span>
                 )}
               </div>
+
+              <div className="mt-3 border-t border-emerald-200 pt-2.5">
+                <div className="mb-1.5 flex items-center justify-between">
+                  <span className="font-bold text-emerald-900">
+                    Connected Employees ({status.connectedClients?.length ?? 0})
+                  </span>
+                </div>
+                {(status.connectedClients ?? []).length === 0 ? (
+                  <p className="text-[11px] text-emerald-800/80">
+                    No employee PCs have connected yet.
+                  </p>
+                ) : (
+                  <div className="flex max-h-32 flex-col gap-1 overflow-y-auto">
+                    {(status.connectedClients ?? []).map((client) => (
+                      <div
+                        key={client.ip}
+                        className="flex items-center justify-between rounded-lg border border-emerald-200 bg-white px-2.5 py-1.5 text-[11px]"
+                      >
+                        <span className="font-semibold text-foreground">{client.ip}</span>
+                        <span className="text-muted-foreground">{client.lastAction}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
             </div>
           )}
 
