@@ -5,7 +5,12 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as XLSX from 'xlsx';
 import { BsonStore } from './bsonStore';
-import { SyncManager } from './syncManager';
+import {
+  listBackupDirectoryEntries,
+  normalizePosixSubPath,
+  resolveSafePath,
+  SyncManager,
+} from './syncManager';
 import type {
   AppSettings,
   BackupItem,
@@ -415,6 +420,155 @@ function registerIpcHandlers() {
       }, 400)
     }
   })
+
+  const resolveBackupItemRoot = (
+    item: BackupItem,
+    destinationPath: string
+  ): { path: string; source: 'backup' | 'source' } | null => {
+    if (item.backupTargetPath && existsSync(item.backupTargetPath)) {
+      return { path: item.backupTargetPath, source: 'backup' }
+    }
+    if (destinationPath) {
+      const candidate = path.join(destinationPath, item.name)
+      if (existsSync(candidate)) {
+        return { path: candidate, source: 'backup' }
+      }
+    }
+    if (existsSync(item.sourcePath)) {
+      return { path: item.sourcePath, source: 'source' }
+    }
+    return null
+  }
+
+  ipcMain.handle('filemap:backup-browse', async (_event, id: string, rawSubPath = '') => {
+    const current = await getStore().loadBackupData()
+    const item = current.items.find((i) => i.id === id)
+    if (!item) {
+      return { ok: false, error: 'Backup item not found.' }
+    }
+    if (item.kind !== 'folder') {
+      return { ok: false, error: 'Only folders can be opened.' }
+    }
+    const syncStatus = await getSyncManager().getStatus()
+    if (syncStatus.role === 'employee') {
+      return getSyncManager().browseBackupFolderFromAdmin(item, rawSubPath)
+    }
+
+    const root = resolveBackupItemRoot(item, current.destinationPath)
+    if (!root) {
+      return { ok: false, error: 'Backed up folder not found on disk.' }
+    }
+    try {
+      const listed = await listBackupDirectoryEntries(root.path, rawSubPath)
+      return {
+        ok: true,
+        itemName: item.name,
+        subPath: listed.subPath,
+        entries: listed.entries,
+        source: root.source,
+      }
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to open folder.',
+      }
+    }
+  })
+
+  ipcMain.handle(
+    'filemap:backup-download-entry',
+    async (_event, id: string, rawRelativePath: string, kind: 'file' | 'folder') => {
+      const current = await getStore().loadBackupData()
+      const item = current.items.find((i) => i.id === id)
+      if (!item) {
+        return { ok: false, error: 'Backup item not found.' }
+      }
+      const relPath = normalizePosixSubPath(rawRelativePath)
+      if (!relPath || relPath.split('/').some((seg) => seg === '..')) {
+        return { ok: false, error: 'Invalid file or folder path.' }
+      }
+      const entryName = relPath.split('/').pop() ?? item.name
+      const targetWin = win ?? BrowserWindow.getFocusedWindow()
+
+      let saveTarget = ''
+      if (kind === 'file') {
+        const options: Electron.SaveDialogOptions = {
+          title: `Save "${entryName}"`,
+          defaultPath: entryName,
+        }
+        const result = targetWin
+          ? await dialog.showSaveDialog(targetWin, options)
+          : await dialog.showSaveDialog(options)
+        if (result.canceled || !result.filePath) {
+          return { ok: false, canceled: true }
+        }
+        saveTarget = result.filePath
+      } else {
+        const options: Electron.OpenDialogOptions = {
+          title: `Save "${entryName}" To Folder`,
+          properties: ['openDirectory', 'createDirectory'],
+        }
+        const result = targetWin
+          ? await dialog.showOpenDialog(targetWin, options)
+          : await dialog.showOpenDialog(options)
+        if (result.canceled || result.filePaths.length === 0) {
+          return { ok: false, canceled: true }
+        }
+        saveTarget = result.filePaths[0]
+      }
+
+      const syncStatus = await getSyncManager().getStatus()
+      if (syncStatus.role === 'employee') {
+        return getSyncManager().downloadBackupEntryFromAdmin(item, relPath, kind, saveTarget)
+      }
+
+      const root = resolveBackupItemRoot(item, current.destinationPath)
+      if (!root) {
+        return { ok: false, error: 'Backed up folder not found on disk.' }
+      }
+      const srcPath = resolveSafePath(root.path, relPath)
+      if (!srcPath || !existsSync(srcPath)) {
+        return { ok: false, error: 'Selected file or folder not found on disk.' }
+      }
+
+      try {
+        win?.webContents.send('filemap:backup-progress', {
+          itemId: item.id,
+          itemName: entryName,
+          mode: 'download',
+          doneFiles: 0,
+          totalFiles: 1,
+          percent: 25,
+        })
+        let savedPath = saveTarget
+        if (kind === 'file') {
+          await fs.mkdir(path.dirname(saveTarget), { recursive: true })
+          await fs.copyFile(srcPath, saveTarget)
+        } else {
+          savedPath = path.join(saveTarget, entryName)
+          await fs.cp(srcPath, savedPath, { recursive: true, force: true })
+        }
+        win?.webContents.send('filemap:backup-progress', {
+          itemId: item.id,
+          itemName: entryName,
+          mode: 'download',
+          doneFiles: 1,
+          totalFiles: 1,
+          percent: 100,
+        })
+        return { ok: true, savedPath }
+      } catch (err) {
+        return {
+          ok: false,
+          error: err instanceof Error ? err.message : 'Download failed',
+        }
+      } finally {
+        setTimeout(() => {
+          win?.webContents.send('filemap:backup-progress', null)
+        }, 400)
+      }
+    }
+  )
 
   ipcMain.handle('filemap:backup-open-dest', async () => {
     const current = await getStore().loadBackupData()

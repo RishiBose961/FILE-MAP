@@ -1,12 +1,17 @@
 import { BSON } from 'bson';
 import fs from 'node:fs/promises';
-import { existsSync, watch, type FSWatcher } from 'node:fs';
+import { createReadStream, createWriteStream, existsSync, watch, type FSWatcher } from 'node:fs';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import type { ReadableStream as WebReadableStream } from 'node:stream/web';
 import type { BsonStore } from './bsonStore';
 import type {
+  BackupBrowseResult,
   BackupData,
+  BackupFolderEntry,
   BackupItem,
   BackupProgress,
   ConnectedClient,
@@ -15,6 +20,75 @@ import type {
   SyncOperation,
   SyncStatus,
 } from '../src/types';
+
+export function normalizePosixSubPath(raw: string): string {
+  return raw
+    .split(/[/\\]+/)
+    .filter((seg) => seg && seg !== '.')
+    .join('/');
+}
+
+export function resolveSafePath(rootDir: string, relPath: string): string | null {
+  const base = path.resolve(rootDir);
+  if (!relPath || !relPath.trim()) {
+    return base;
+  }
+  const segments = relPath.split(/[/\\]+/).filter((seg) => seg && seg !== '.');
+  if (segments.some((seg) => seg === '..')) {
+    return null;
+  }
+  const resolved = path.resolve(base, ...segments);
+  if (resolved !== base && !resolved.startsWith(base + path.sep)) {
+    return null;
+  }
+  return resolved;
+}
+
+export async function listBackupDirectoryEntries(
+  rootDir: string,
+  rawSubPath = ''
+): Promise<{ entries: BackupFolderEntry[]; subPath: string }> {
+  const subPath = normalizePosixSubPath(rawSubPath);
+  const targetDir = resolveSafePath(rootDir, subPath);
+  if (!targetDir || !existsSync(targetDir)) {
+    throw new Error('Folder not found.');
+  }
+  const dirStat = await fs.stat(targetDir);
+  if (!dirStat.isDirectory()) {
+    throw new Error('Selected path is not a folder.');
+  }
+
+  const dirents = await fs.readdir(targetDir, { withFileTypes: true });
+  const entries: BackupFolderEntry[] = [];
+
+  for (const dirent of dirents) {
+    if (!dirent.isDirectory() && !dirent.isFile()) continue;
+    const childPath = path.join(targetDir, dirent.name);
+    let sizeBytes = 0;
+    let modifiedAt: string | null = null;
+    try {
+      const stat = await fs.stat(childPath);
+      sizeBytes = dirent.isDirectory() ? 0 : stat.size;
+      modifiedAt = stat.mtime.toISOString();
+    } catch {
+      // keep defaults if stat fails on an entry
+    }
+    entries.push({
+      name: dirent.name,
+      relativePath: subPath ? `${subPath}/${dirent.name}` : dirent.name,
+      kind: dirent.isDirectory() ? 'folder' : 'file',
+      sizeBytes,
+      modifiedAt,
+    });
+  }
+
+  entries.sort((a, b) => {
+    if (a.kind !== b.kind) return a.kind === 'folder' ? -1 : 1;
+    return a.name.localeCompare(b.name, undefined, { sensitivity: 'base', numeric: true });
+  });
+
+  return { entries, subPath };
+}
 
 function getLocalLanIps(): string[] {
   const nets = os.networkInterfaces();
@@ -301,10 +375,11 @@ export class SyncManager {
           return;
         }
 
-        if (req.method === 'GET' && url === '/api/backup/files') {
-          this.recordClient(req, 'Listing backup files');
+        if (req.method === 'GET' && url === '/api/backup/browse') {
+          this.recordClient(req, 'Browsing backup folder');
           const parsedUrl = new URL(req.url ?? '/', 'http://localhost');
           const itemId = parsedUrl.searchParams.get('itemId') ?? '';
+          const subPath = parsedUrl.searchParams.get('subPath') ?? '';
           const backup = await this.store.loadBackupData();
           const item = backup.items.find((i) => i.id === itemId);
           if (!item || !backup.destinationPath) {
@@ -312,18 +387,83 @@ export class SyncManager {
             res.end(JSON.stringify({ error: 'Backup item not found on Admin' }));
             return;
           }
-          const rootTarget = item.backupTargetPath || path.join(backup.destinationPath, item.name);
+          const rootTarget =
+            item.backupTargetPath && existsSync(item.backupTargetPath)
+              ? item.backupTargetPath
+              : path.join(backup.destinationPath, item.name);
+          if (!existsSync(rootTarget)) {
+            res.writeHead(404, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'Backed up folder not found on Admin disk' }));
+            return;
+          }
+          const resolved = resolveSafePath(rootTarget, subPath);
+          if (!resolved) {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'Invalid folder path' }));
+            return;
+          }
+          try {
+            const listed = await listBackupDirectoryEntries(rootTarget, subPath);
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                ok: true,
+                itemName: item.name,
+                subPath: listed.subPath,
+                entries: listed.entries,
+                source: 'backup',
+              })
+            );
+          } catch (browseErr) {
+            res.writeHead(404, { 'Content-Type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                error: browseErr instanceof Error ? browseErr.message : 'Could not open folder',
+              })
+            );
+          }
+          return;
+        }
+
+        if (req.method === 'GET' && url === '/api/backup/files') {
+          this.recordClient(req, 'Listing backup files');
+          const parsedUrl = new URL(req.url ?? '/', 'http://localhost');
+          const itemId = parsedUrl.searchParams.get('itemId') ?? '';
+          const rawSubPath = parsedUrl.searchParams.get('subPath') ?? '';
+          const backup = await this.store.loadBackupData();
+          const item = backup.items.find((i) => i.id === itemId);
+          if (!item || !backup.destinationPath) {
+            res.writeHead(404, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'Backup item not found on Admin' }));
+            return;
+          }
+          const rootTarget =
+            item.backupTargetPath && existsSync(item.backupTargetPath)
+              ? item.backupTargetPath
+              : path.join(backup.destinationPath, item.name);
           if (!existsSync(rootTarget)) {
             res.writeHead(404, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ error: 'Backed up files not found on Admin disk' }));
             return;
           }
-          const files = await this.collectFiles(rootTarget, item.name);
+          const subPath = normalizePosixSubPath(rawSubPath);
+          const scanTarget = resolveSafePath(rootTarget, subPath);
+          if (!scanTarget || !existsSync(scanTarget)) {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'Invalid backup subfolder path' }));
+            return;
+          }
+          const baseName = subPath ? path.join(item.name, ...subPath.split('/')) : item.name;
+          const files = await this.collectFiles(scanTarget, baseName);
+          const entryPaths = (await this.collectFiles(scanTarget, subPath)).map((f) =>
+            normalizePosixSubPath(f.relativePath)
+          );
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(
             JSON.stringify({
               ok: true,
               files: files.map((f) => f.relativePath),
+              entryPaths,
             })
           );
           return;
@@ -332,25 +472,63 @@ export class SyncManager {
         if (req.method === 'GET' && url === '/api/backup/file') {
           this.recordClient(req, 'Downloading backup file');
           const parsedUrl = new URL(req.url ?? '/', 'http://localhost');
+          const itemId = parsedUrl.searchParams.get('itemId') ?? '';
+          const subPath = parsedUrl.searchParams.get('subPath') ?? '';
           const relPath = (parsedUrl.searchParams.get('rel') ?? '').replace(/^[/\\]+/, '');
           const backup = await this.store.loadBackupData();
-          if (!backup.destinationPath || !relPath || relPath.includes('..')) {
+          if (!backup.destinationPath) {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'Admin backup location not configured' }));
+            return;
+          }
+
+          let fullPath: string | null = null;
+          if (itemId && subPath) {
+            const item = backup.items.find((i) => i.id === itemId);
+            if (!item) {
+              res.writeHead(404, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ error: 'Backup item not found on Admin' }));
+              return;
+            }
+            const rootTarget =
+              item.backupTargetPath && existsSync(item.backupTargetPath)
+                ? item.backupTargetPath
+                : path.join(backup.destinationPath, item.name);
+            fullPath = resolveSafePath(rootTarget, subPath);
+          } else if (relPath) {
+            fullPath = resolveSafePath(backup.destinationPath, relPath);
+          }
+
+          if (!fullPath) {
             res.writeHead(400, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ error: 'Invalid backup file request' }));
             return;
           }
-          const fullPath = path.join(backup.destinationPath, relPath);
           if (!existsSync(fullPath)) {
             res.writeHead(404, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ error: 'File not found on Admin' }));
             return;
           }
-          const buf = await fs.readFile(fullPath);
+          const stat = await fs.stat(fullPath);
+          if (!stat.isFile()) {
+            res.writeHead(400, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'Requested path is not a file' }));
+            return;
+          }
           res.writeHead(200, {
             'Content-Type': 'application/octet-stream',
-            'Content-Length': buf.byteLength,
+            'Content-Length': stat.size,
           });
-          res.end(buf);
+          createReadStream(fullPath)
+            .on('error', () => {
+              if (!res.headersSent) {
+                res.writeHead(500, { 'Content-Type': 'application/json' });
+                res.end(JSON.stringify({ error: 'Failed to read file on Admin' }));
+              } else {
+                res.destroy();
+              }
+            })
+            .pipe(res);
           return;
         }
 
@@ -667,6 +845,171 @@ export class SyncManager {
         ok: false,
         error: err instanceof Error ? err.message : 'Download failed',
       };
+    }
+  }
+
+  async browseBackupFolderFromAdmin(
+    item: BackupItem,
+    rawSubPath = ''
+  ): Promise<BackupBrowseResult> {
+    const baseUrl = buildBaseUrl(this.config.adminIp, this.config.port);
+    if (!baseUrl) {
+      return { ok: false, error: 'Admin IP is not configured.' };
+    }
+    const subPath = normalizePosixSubPath(rawSubPath);
+    try {
+      const res = await fetch(
+        `${baseUrl}/api/backup/browse?itemId=${encodeURIComponent(item.id)}&subPath=${encodeURIComponent(subPath)}`,
+        { signal: AbortSignal.timeout(10000) }
+      );
+      const data = (await res.json()) as Partial<BackupBrowseResult>;
+      if (!res.ok || !data.ok) {
+        return {
+          ok: false,
+          error: data.error ?? `Failed to browse folder (${res.status})`,
+        };
+      }
+      return {
+        ok: true,
+        itemName: data.itemName ?? item.name,
+        subPath: data.subPath ?? subPath,
+        entries: Array.isArray(data.entries) ? data.entries : [],
+        source: 'backup',
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Could not reach Admin server.',
+      };
+    }
+  }
+
+  async downloadBackupEntryFromAdmin(
+    item: BackupItem,
+    rawRelativePath: string,
+    kind: 'file' | 'folder',
+    saveTarget: string
+  ): Promise<{ ok: boolean; savedPath?: string; error?: string }> {
+    const baseUrl = buildBaseUrl(this.config.adminIp, this.config.port);
+    if (!baseUrl) {
+      return { ok: false, error: 'Admin IP is not configured.' };
+    }
+    const relPath = normalizePosixSubPath(rawRelativePath);
+    const entryName = relPath.split('/').filter(Boolean).pop() ?? item.name;
+    try {
+      if (kind === 'file') {
+        this.onBackupProgress({
+          itemId: item.id,
+          itemName: entryName,
+          mode: 'download',
+          doneFiles: 0,
+          totalFiles: 1,
+          percent: 0,
+        });
+        const fileRes = await fetch(
+          `${baseUrl}/api/backup/file?itemId=${encodeURIComponent(item.id)}&subPath=${encodeURIComponent(relPath)}`,
+          { signal: AbortSignal.timeout(120000) }
+        );
+        if (!fileRes.ok) {
+          throw new Error(`Failed downloading ${entryName}`);
+        }
+        await fs.mkdir(path.dirname(saveTarget), { recursive: true });
+        if (fileRes.body) {
+          await pipeline(
+            Readable.fromWeb(fileRes.body as unknown as WebReadableStream),
+            createWriteStream(saveTarget)
+          );
+        } else {
+          const buf = Buffer.from(await fileRes.arrayBuffer());
+          await fs.writeFile(saveTarget, buf);
+        }
+        this.onBackupProgress({
+          itemId: item.id,
+          itemName: entryName,
+          mode: 'download',
+          doneFiles: 1,
+          totalFiles: 1,
+          percent: 100,
+        });
+        return { ok: true, savedPath: saveTarget };
+      }
+
+      // Folder download
+      const listRes = await fetch(
+        `${baseUrl}/api/backup/files?itemId=${encodeURIComponent(item.id)}&subPath=${encodeURIComponent(relPath)}`,
+        { signal: AbortSignal.timeout(10000) }
+      );
+      if (!listRes.ok) {
+        const errText = await listRes.text();
+        throw new Error(errText || 'Could not list folder files on Admin.');
+      }
+      const listJson = (await listRes.json()) as { entryPaths?: string[]; files?: string[] };
+      const entryPaths = Array.isArray(listJson.entryPaths) ? listJson.entryPaths : [];
+      if (entryPaths.length === 0) {
+        const fallbackDir = path.join(saveTarget, entryName);
+        await fs.mkdir(fallbackDir, { recursive: true });
+        return { ok: true, savedPath: fallbackDir };
+      }
+
+      const relSegs = relPath.split('/').filter(Boolean);
+      const prefixLen = Math.max(0, relSegs.length - 1);
+      const totalFiles = entryPaths.length;
+      let doneFiles = 0;
+
+      this.onBackupProgress({
+        itemId: item.id,
+        itemName: entryName,
+        mode: 'download',
+        doneFiles: 0,
+        totalFiles,
+        percent: 0,
+      });
+
+      for (const entryRel of entryPaths) {
+        const fileRes = await fetch(
+          `${baseUrl}/api/backup/file?itemId=${encodeURIComponent(item.id)}&subPath=${encodeURIComponent(entryRel)}`,
+          { signal: AbortSignal.timeout(120000) }
+        );
+        if (!fileRes.ok) {
+          throw new Error(`Failed downloading ${entryRel}`);
+        }
+        const outSegs = normalizePosixSubPath(entryRel).split('/').slice(prefixLen);
+        const outPath = resolveSafePath(saveTarget, outSegs.join('/'));
+        if (!outPath) {
+          throw new Error(`Invalid output path for ${entryRel}`);
+        }
+        await fs.mkdir(path.dirname(outPath), { recursive: true });
+        if (fileRes.body) {
+          await pipeline(
+            Readable.fromWeb(fileRes.body as unknown as WebReadableStream),
+            createWriteStream(outPath)
+          );
+        } else {
+          const buf = Buffer.from(await fileRes.arrayBuffer());
+          await fs.writeFile(outPath, buf);
+        }
+
+        doneFiles += 1;
+        this.onBackupProgress({
+          itemId: item.id,
+          itemName: entryName,
+          mode: 'download',
+          doneFiles,
+          totalFiles,
+          percent: Math.round((doneFiles / totalFiles) * 100),
+        });
+      }
+
+      return { ok: true, savedPath: path.join(saveTarget, entryName) };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Download failed',
+      };
+    } finally {
+      setTimeout(() => {
+        this.onBackupProgress(null);
+      }, 400);
     }
   }
 

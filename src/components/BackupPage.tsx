@@ -1,7 +1,9 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
+  ArrowLeft,
   CheckCircle2,
+  ChevronRight,
   Clock,
   Download,
   FileText,
@@ -10,12 +12,21 @@ import {
   HardDriveUpload,
   Plus,
   RefreshCw,
+  Search,
   Trash2,
 } from 'lucide-react';
-import type { BackupData, BackupProgress, SyncRole } from '../types';
+import type {
+  BackupData,
+  BackupFolderEntry,
+  BackupItem,
+  BackupProgress,
+  SyncRole,
+} from '../types';
+import { formatBytes } from '@/utils/fileMapHelpers';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Card } from '@/components/ui/card';
+import { Input } from '@/components/ui/input';
 import {
   Table,
   TableBody,
@@ -54,6 +65,17 @@ export function BackupPage({ role, onNotify }: BackupPageProps) {
   const [busyId, setBusyId] = useState<string | 'all' | null>(null);
   const [progress, setProgress] = useState<BackupProgress | null>(null);
 
+  // Folder browser state
+  const [browsingItemId, setBrowsingItemId] = useState<string | null>(null);
+  const [subPath, setSubPath] = useState('');
+  const [entries, setEntries] = useState<BackupFolderEntry[]>([]);
+  const [browseSource, setBrowseSource] = useState<'backup' | 'source' | null>(null);
+  const [browseLoading, setBrowseLoading] = useState(false);
+  const [browseError, setBrowseError] = useState<string | null>(null);
+  const [browseSearch, setBrowseSearch] = useState('');
+  const [downloadingEntryPath, setDownloadingEntryPath] = useState<string | null>(null);
+  const browseReqRef = useRef(0);
+
   useEffect(() => {
     let mounted = true;
     window.fileMapApi
@@ -76,6 +98,137 @@ export function BackupPage({ role, onNotify }: BackupPageProps) {
       unsubProgress();
     };
   }, []);
+
+  const browsingItem: BackupItem | null = useMemo(() => {
+    if (!browsingItemId) return null;
+    return backup.items.find((i) => i.id === browsingItemId && i.kind === 'folder') ?? null;
+  }, [backup.items, browsingItemId]);
+
+  useEffect(() => {
+    if (browsingItemId && !browsingItem) {
+      setBrowsingItemId(null);
+      setSubPath('');
+      setEntries([]);
+      setBrowseError(null);
+      setBrowseSearch('');
+    }
+  }, [browsingItemId, browsingItem]);
+
+  const loadFolderContents = useCallback(async (itemId: string, targetSubPath: string) => {
+    const reqId = ++browseReqRef.current;
+    setBrowseLoading(true);
+    setBrowseError(null);
+    try {
+      const res = await window.fileMapApi.browseBackupFolder(itemId, targetSubPath);
+      if (browseReqRef.current !== reqId) return;
+      if (res.ok) {
+        setSubPath(res.subPath ?? targetSubPath);
+        setEntries(res.entries ?? []);
+        setBrowseSource(res.source ?? null);
+      } else {
+        setEntries([]);
+        setBrowseError(res.error ?? 'Could not open folder.');
+      }
+    } catch (err) {
+      if (browseReqRef.current !== reqId) return;
+      setEntries([]);
+      setBrowseError(err instanceof Error ? err.message : 'Could not open folder.');
+    } finally {
+      if (browseReqRef.current === reqId) {
+        setBrowseLoading(false);
+      }
+    }
+  }, []);
+
+  const handleOpenFolder = useCallback(
+    (item: BackupItem, targetSubPath = '') => {
+      if (item.kind !== 'folder') return;
+      if (isEmployee && !item.backedUp) {
+        onNotify('This folder has not finished uploading to Admin yet');
+        return;
+      }
+      setBrowsingItemId(item.id);
+      setBrowseSearch('');
+      setSubPath(targetSubPath);
+      void loadFolderContents(item.id, targetSubPath);
+    },
+    [isEmployee, loadFolderContents, onNotify]
+  );
+
+  const handleCloseBrowser = () => {
+    browseReqRef.current += 1;
+    setBrowsingItemId(null);
+    setSubPath('');
+    setEntries([]);
+    setBrowseSource(null);
+    setBrowseError(null);
+    setBrowseSearch('');
+  };
+
+  const handleGoUp = () => {
+    if (!browsingItem) return;
+    if (!subPath) {
+      handleCloseBrowser();
+      return;
+    }
+    const parts = subPath.split('/').filter(Boolean);
+    parts.pop();
+    setBrowseSearch('');
+    void loadFolderContents(browsingItem.id, parts.join('/'));
+  };
+
+  const handleNavigateBreadcrumb = (index: number) => {
+    if (!browsingItem) return;
+    const parts = subPath.split('/').filter(Boolean);
+    const nextSubPath = index < 0 ? '' : parts.slice(0, index + 1).join('/');
+    setBrowseSearch('');
+    void loadFolderContents(browsingItem.id, nextSubPath);
+  };
+
+  const handleDownloadEntry = async (entry: BackupFolderEntry) => {
+    if (!browsingItem) return;
+    setDownloadingEntryPath(entry.relativePath);
+    try {
+      const res = await window.fileMapApi.downloadBackupEntry(
+        browsingItem.id,
+        entry.relativePath,
+        entry.kind
+      );
+      if (res.canceled) return;
+      if (res.ok) {
+        onNotify(`Downloaded "${entry.name}" to ${res.savedPath}`);
+      } else {
+        onNotify(res.error ?? `Failed to download "${entry.name}"`);
+      }
+    } finally {
+      setDownloadingEntryPath(null);
+    }
+  };
+
+  const handleDownloadCurrentFolder = async () => {
+    if (!browsingItem) return;
+    if (!subPath) {
+      await handleDownloadItem(browsingItem.id, browsingItem.name);
+      return;
+    }
+    const currentName = subPath.split('/').filter(Boolean).pop() ?? browsingItem.name;
+    setDownloadingEntryPath('__current__');
+    try {
+      const res = await window.fileMapApi.downloadBackupEntry(
+        browsingItem.id,
+        subPath,
+        'folder'
+      );
+      if (res.canceled) return;
+      if (res.ok) {
+        onNotify(`Downloaded "${currentName}" to ${res.savedPath}`);
+      } else {
+        onNotify(res.error ?? `Failed to download "${currentName}"`);
+      }
+    } finally {
+      setDownloadingEntryPath(null);
+    }
+  };
 
   const handleSelectDest = async () => {
     const next = await window.fileMapApi.selectBackupDestination();
@@ -155,6 +308,31 @@ export function BackupPage({ role, onNotify }: BackupPageProps) {
     }
   };
 
+  const subPathParts = useMemo(
+    () => subPath.split('/').filter(Boolean),
+    [subPath]
+  );
+
+  const filteredEntries = useMemo(() => {
+    const q = browseSearch.trim().toLowerCase();
+    if (!q) return entries;
+    return entries.filter((e) => e.name.toLowerCase().includes(q));
+  }, [entries, browseSearch]);
+
+  const entryStats = useMemo(() => {
+    let folders = 0;
+    let files = 0;
+    let totalBytes = 0;
+    for (const e of entries) {
+      if (e.kind === 'folder') folders += 1;
+      else {
+        files += 1;
+        totalBytes += e.sizeBytes;
+      }
+    }
+    return { folders, files, totalBytes };
+  }, [entries]);
+
   const backedUpCount = backup.items.filter((i) => i.backedUp).length;
   const pendingCount = backup.items.length - backedUpCount;
 
@@ -172,8 +350,8 @@ export function BackupPage({ role, onNotify }: BackupPageProps) {
         <div>
           <h2 className="text-xl font-bold tracking-tight">File & Folder Backup</h2>
           <p className="text-xs text-muted-foreground">
-            Choose a backup folder, add any files or folders from this PC, and back them
-            up in one click. Saved in <code>backup.bson</code>.
+            Choose a backup folder, add any files or folders from this PC, and open any
+            backed-up folder to download specific files. Saved in <code>backup.bson</code>.
           </p>
         </div>
 
@@ -220,55 +398,6 @@ export function BackupPage({ role, onNotify }: BackupPageProps) {
         </div>
       </div>
 
-      {/* Backup Destination Card (Admin / Local only) */}
-      {isEmployee ? (
-        <Card className="mb-5 border-sky-200 bg-sky-50/70 p-4">
-          <div className="text-xs font-bold text-sky-900">
-            Employee Mode — Backup Location Managed by Admin
-          </div>
-          <p className="mt-1 text-xs text-sky-800">
-            You don&apos;t need to set a backup path here. Just add your files or folders
-            and they will sync to the Admin PC automatically when online. Only Admin
-            chooses the backup folder and runs the backup.
-          </p>
-        </Card>
-      ) : (
-        <Card className="mb-5 flex flex-wrap items-center justify-between gap-4 border-slate-300 bg-slate-50/70 p-4">
-          <div className="min-w-0 flex-1">
-            <div className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-              Backup Location
-            </div>
-            {backup.destinationPath ? (
-              <div className="mt-1 truncate text-sm font-semibold text-foreground" title={backup.destinationPath}>
-                {backup.destinationPath}
-              </div>
-            ) : (
-              <div className="mt-1 text-sm font-medium text-amber-700">
-                No backup location selected yet — click &ldquo;Select Location&rdquo; to choose a folder or drive.
-              </div>
-            )}
-          </div>
-
-          <div className="flex items-center gap-2">
-            {backup.destinationPath && (
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                onClick={() => window.fileMapApi.openBackupDestination()}
-              >
-                <FolderOpen size={14} />
-                Open Folder
-              </Button>
-            )}
-            <Button type="button" size="sm" variant="outline" onClick={handleSelectDest}>
-              <Folder size={14} />
-              {backup.destinationPath ? 'Change Location' : 'Select Location'}
-            </Button>
-          </div>
-        </Card>
-      )}
-
       {/* Live Upload / Download / Backup Progress Bar */}
       {progress && (
         <Card className="mb-4 border-primary/40 bg-accent/40 p-4">
@@ -294,174 +423,536 @@ export function BackupPage({ role, onNotify }: BackupPageProps) {
         </Card>
       )}
 
-      {/* Summary Pills */}
-      {backup.items.length > 0 && (
-        <div className="mb-4 flex flex-wrap items-center gap-2">
-          <Badge variant="success" className="gap-1.5 px-3 py-1">
-            <CheckCircle2 size={13} />
-            {backedUpCount} Backed Up
-          </Badge>
-          {pendingCount > 0 && (
-            <Badge variant="warning" className="gap-1.5 px-3 py-1">
-              <Clock size={13} />
-              {pendingCount} Pending
-            </Badge>
-          )}
-        </div>
-      )}
+      {/* Inside Folder Browser View */}
+      {browsingItem ? (
+        <Card className="overflow-hidden border-slate-300">
+          {/* Browser Header & Breadcrumbs */}
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border bg-slate-50/80 px-4 py-3">
+            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                onClick={handleGoUp}
+                title={subPath ? 'Go up one folder' : 'Back to backup list'}
+              >
+                <ArrowLeft size={13} />
+                Back
+              </Button>
 
-      {/* Backup Items Table */}
-      {backup.items.length === 0 ? (
-        <Card className="mx-auto mt-6 flex max-w-lg flex-col items-center gap-3 border-dashed border-slate-300 p-10 text-center">
-          <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-primary/10 text-primary">
-            <HardDriveUpload size={24} />
+              <nav
+                aria-label="Folder breadcrumb"
+                className="flex min-w-0 flex-wrap items-center gap-1 text-xs"
+              >
+                <button
+                  type="button"
+                  onClick={handleCloseBrowser}
+                  className="cursor-pointer rounded px-1.5 py-0.5 font-medium text-muted-foreground transition-colors hover:bg-slate-200/70 hover:text-foreground"
+                >
+                  Backups
+                </button>
+                <ChevronRight size={13} className="shrink-0 text-slate-400" />
+                <button
+                  type="button"
+                  onClick={() => handleNavigateBreadcrumb(-1)}
+                  className={cn(
+                    'cursor-pointer truncate rounded px-1.5 py-0.5 transition-colors hover:bg-slate-200/70',
+                    subPathParts.length === 0
+                      ? 'font-bold text-foreground'
+                      : 'font-medium text-muted-foreground hover:text-foreground'
+                  )}
+                >
+                  {browsingItem.name}
+                </button>
+                {subPathParts.map((part, idx) => {
+                  const isLast = idx === subPathParts.length - 1;
+                  return (
+                    <span key={`${part}-${idx}`} className="inline-flex min-w-0 items-center gap-1">
+                      <ChevronRight size={13} className="shrink-0 text-slate-400" />
+                      <button
+                        type="button"
+                        onClick={() => handleNavigateBreadcrumb(idx)}
+                        className={cn(
+                          'cursor-pointer truncate rounded px-1.5 py-0.5 transition-colors hover:bg-slate-200/70',
+                          isLast
+                            ? 'font-bold text-foreground'
+                            : 'font-medium text-muted-foreground hover:text-foreground'
+                        )}
+                      >
+                        {part}
+                      </button>
+                    </span>
+                  );
+                })}
+              </nav>
+
+              {isEmployee ? (
+                <Badge variant="secondary" className="ml-1 text-[10px]">
+                  From Admin
+                </Badge>
+              ) : browseSource === 'backup' ? (
+                <Badge variant="success" className="ml-1 text-[10px]">
+                  Backup Copy
+                </Badge>
+              ) : browseSource === 'source' ? (
+                <Badge variant="warning" className="ml-1 text-[10px]">
+                  Source Folder
+                </Badge>
+              ) : null}
+            </div>
+
+            <div className="flex items-center gap-2">
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                disabled={browseLoading}
+                onClick={() => void loadFolderContents(browsingItem.id, subPath)}
+                title="Refresh folder contents"
+              >
+                <RefreshCw size={12} className={cn(browseLoading && 'animate-spin')} />
+                Refresh
+              </Button>
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                disabled={downloadingEntryPath !== null || busyId !== null}
+                onClick={handleDownloadCurrentFolder}
+                title={subPath ? 'Download this subfolder' : 'Download the whole folder'}
+              >
+                <Download size={12} />
+                Download Folder
+              </Button>
+            </div>
           </div>
-          <h3 className="text-base font-bold">No Files or Folders Added Yet</h3>
-          <p className="text-xs text-muted-foreground">
-            Click <strong>Add Files</strong> or <strong>Add Folders</strong> to select what
-            you want to back up. Backed-up items will show a green tick icon.
-          </p>
-          <div className="mt-1 flex gap-2">
-            <Button size="sm" variant="outline" onClick={handleAddFiles}>
-              <Plus size={14} />
-              Add Files
-            </Button>
-            <Button size="sm" onClick={handleAddFolders}>
-              <Plus size={14} />
-              Add Folders
-            </Button>
+
+          {/* Filter & Stats Bar */}
+          <div className="flex flex-wrap items-center justify-between gap-3 border-b border-border bg-white px-4 py-2.5">
+            <div className="relative w-full max-w-xs">
+              <Search
+                size={14}
+                className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground"
+              />
+              <Input
+                value={browseSearch}
+                onChange={(e) => setBrowseSearch(e.target.value)}
+                placeholder="Filter files and folders..."
+                className="h-8 pl-8 text-xs"
+              />
+            </div>
+
+            <div className="text-xs text-muted-foreground">
+              {entryStats.folders} {entryStats.folders === 1 ? 'folder' : 'folders'},{' '}
+              {entryStats.files} {entryStats.files === 1 ? 'file' : 'files'}
+              {entryStats.totalBytes > 0 ? ` • ${formatBytes(entryStats.totalBytes)}` : ''}
+            </div>
           </div>
+
+          {/* Folder Contents */}
+          {browseLoading ? (
+            <div className="flex items-center justify-center gap-2 p-10 text-sm text-muted-foreground">
+              <RefreshCw size={15} className="animate-spin" />
+              Loading folder contents...
+            </div>
+          ) : browseError ? (
+            <div className="flex flex-col items-center gap-2 p-10 text-center">
+              <AlertCircle size={22} className="text-destructive" />
+              <div className="text-sm font-semibold text-foreground">
+                Unable to open folder
+              </div>
+              <p className="max-w-md text-xs text-muted-foreground">{browseError}</p>
+              <div className="mt-2 flex items-center gap-2">
+                <Button
+                  type="button"
+                  size="xs"
+                  variant="outline"
+                  onClick={() => void loadFolderContents(browsingItem.id, subPath)}
+                >
+                  <RefreshCw size={12} />
+                  Retry
+                </Button>
+                <Button type="button" size="xs" variant="ghost" onClick={handleGoUp}>
+                  Go Back
+                </Button>
+              </div>
+            </div>
+          ) : entries.length === 0 ? (
+            <div className="flex flex-col items-center gap-2 p-10 text-center text-muted-foreground">
+              <FolderOpen size={24} className="text-slate-300" />
+              <div className="text-sm font-medium text-foreground">This folder is empty</div>
+              <p className="text-xs">No files or subfolders were found inside.</p>
+            </div>
+          ) : filteredEntries.length === 0 ? (
+            <div className="flex flex-col items-center gap-2 p-10 text-center text-muted-foreground">
+              <Search size={20} className="text-slate-300" />
+              <div className="text-sm font-medium text-foreground">No matching items</div>
+              <p className="text-xs">
+                Nothing matched &ldquo;{browseSearch}&rdquo; in this folder.
+              </p>
+            </div>
+          ) : (
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>Name</TableHead>
+                  <TableHead>Type</TableHead>
+                  <TableHead>Size</TableHead>
+                  <TableHead>Modified</TableHead>
+                  <TableHead className="text-right">Actions</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {filteredEntries.map((entry) => {
+                  const isFolder = entry.kind === 'folder';
+                  const isDownloading = downloadingEntryPath === entry.relativePath;
+                  return (
+                    <TableRow key={entry.relativePath}>
+                      <TableCell>
+                        {isFolder ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setBrowseSearch('');
+                              void loadFolderContents(browsingItem.id, entry.relativePath);
+                            }}
+                            className="group flex cursor-pointer items-center gap-2.5 text-left"
+                          >
+                            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-amber-50">
+                              <Folder size={17} className="text-amber-600" />
+                            </div>
+                            <span className="font-semibold text-foreground group-hover:text-primary group-hover:underline">
+                              {entry.name}
+                            </span>
+                          </button>
+                        ) : (
+                          <div className="flex items-center gap-2.5">
+                            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-slate-100">
+                              <FileText size={17} className="text-primary" />
+                            </div>
+                            <span className="font-medium text-foreground">{entry.name}</span>
+                          </div>
+                        )}
+                      </TableCell>
+
+                      <TableCell className="whitespace-nowrap">
+                        <Badge variant="secondary" className="capitalize">
+                          {entry.kind}
+                        </Badge>
+                      </TableCell>
+
+                      <TableCell className="whitespace-nowrap text-xs text-muted-foreground">
+                        {isFolder ? '—' : formatBytes(entry.sizeBytes)}
+                      </TableCell>
+
+                      <TableCell className="whitespace-nowrap text-xs text-muted-foreground">
+                        {formatDateTime(entry.modifiedAt)}
+                      </TableCell>
+
+                      <TableCell className="whitespace-nowrap text-right">
+                        <div className="inline-flex items-center gap-1.5">
+                          {isFolder && (
+                            <Button
+                              type="button"
+                              size="xs"
+                              variant="outline"
+                              onClick={() => {
+                                setBrowseSearch('');
+                                void loadFolderContents(browsingItem.id, entry.relativePath);
+                              }}
+                              title="Open subfolder"
+                            >
+                              <FolderOpen size={12} />
+                              Open
+                            </Button>
+                          )}
+                          <Button
+                            type="button"
+                            size="xs"
+                            variant="outline"
+                            disabled={downloadingEntryPath !== null || busyId !== null}
+                            onClick={() => void handleDownloadEntry(entry)}
+                            title={
+                              isFolder
+                                ? 'Download this subfolder'
+                                : 'Download this specific file'
+                            }
+                          >
+                            <Download size={12} />
+                            {isDownloading ? 'Saving...' : 'Download'}
+                          </Button>
+                        </div>
+                      </TableCell>
+                    </TableRow>
+                  );
+                })}
+              </TableBody>
+            </Table>
+          )}
         </Card>
       ) : (
-        <Card className="overflow-hidden border-slate-300">
-          <Table>
-            <TableHeader>
-              <TableRow>
-                <TableHead>File / Folder</TableHead>
-                <TableHead>Type</TableHead>
-                <TableHead>Source Path</TableHead>
-                <TableHead>Status & Last Backup</TableHead>
-                <TableHead className="text-right">Actions</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {backup.items.map((item) => {
-                const isFolder = item.kind === 'folder';
-                const isBusy = busyId === item.id || busyId === 'all';
-                return (
-                  <TableRow
-                    key={item.id}
-                    className={cn(item.backedUp && 'bg-emerald-50/25')}
+        <>
+          {/* Backup Destination Card (Admin / Local only) */}
+          {isEmployee ? (
+            <Card className="mb-5 border-sky-200 bg-sky-50/70 p-4">
+              <div className="text-xs font-bold text-sky-900">
+                Employee Mode — Backup Location Managed by Admin
+              </div>
+              <p className="mt-1 text-xs text-sky-800">
+                You don&apos;t need to set a backup path here. Just add your files or folders
+                and they will sync to the Admin PC automatically when online. Only Admin
+                chooses the backup folder and runs the backup.
+              </p>
+            </Card>
+          ) : (
+            <Card className="mb-5 flex flex-wrap items-center justify-between gap-4 border-slate-300 bg-slate-50/70 p-4">
+              <div className="min-w-0 flex-1">
+                <div className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+                  Backup Location
+                </div>
+                {backup.destinationPath ? (
+                  <div
+                    className="mt-1 truncate text-sm font-semibold text-foreground"
+                    title={backup.destinationPath}
                   >
-                    <TableCell>
-                      <div className="flex items-center gap-2.5">
-                        <div className="relative flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-slate-100">
-                          {isFolder ? (
-                            <Folder size={17} className="text-amber-600" />
-                          ) : (
-                            <FileText size={17} className="text-primary" />
-                          )}
-                          {item.backedUp && (
-                            <span
-                              title="Backed up"
-                              className="absolute -bottom-1 -right-1 flex h-4 w-4 items-center justify-center rounded-full bg-white shadow-xs"
+                    {backup.destinationPath}
+                  </div>
+                ) : (
+                  <div className="mt-1 text-sm font-medium text-amber-700">
+                    No backup location selected yet — click &ldquo;Select Location&rdquo; to
+                    choose a folder or drive.
+                  </div>
+                )}
+              </div>
+
+              <div className="flex items-center gap-2">
+                {backup.destinationPath && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() => window.fileMapApi.openBackupDestination()}
+                  >
+                    <FolderOpen size={14} />
+                    Open Folder
+                  </Button>
+                )}
+                <Button type="button" size="sm" variant="outline" onClick={handleSelectDest}>
+                  <Folder size={14} />
+                  {backup.destinationPath ? 'Change Location' : 'Select Location'}
+                </Button>
+              </div>
+            </Card>
+          )}
+
+          {/* Summary Pills */}
+          {backup.items.length > 0 && (
+            <div className="mb-4 flex flex-wrap items-center gap-2">
+              <Badge variant="success" className="gap-1.5 px-3 py-1">
+                <CheckCircle2 size={13} />
+                {backedUpCount} Backed Up
+              </Badge>
+              {pendingCount > 0 && (
+                <Badge variant="warning" className="gap-1.5 px-3 py-1">
+                  <Clock size={13} />
+                  {pendingCount} Pending
+                </Badge>
+              )}
+            </div>
+          )}
+
+          {/* Backup Items Table */}
+          {backup.items.length === 0 ? (
+            <Card className="mx-auto mt-6 flex max-w-lg flex-col items-center gap-3 border-dashed border-slate-300 p-10 text-center">
+              <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-primary/10 text-primary">
+                <HardDriveUpload size={24} />
+              </div>
+              <h3 className="text-base font-bold">No Files or Folders Added Yet</h3>
+              <p className="text-xs text-muted-foreground">
+                Click <strong>Add Files</strong> or <strong>Add Folders</strong> to select what
+                you want to back up. Backed-up items will show a green tick icon.
+              </p>
+              <div className="mt-1 flex gap-2">
+                <Button size="sm" variant="outline" onClick={handleAddFiles}>
+                  <Plus size={14} />
+                  Add Files
+                </Button>
+                <Button size="sm" onClick={handleAddFolders}>
+                  <Plus size={14} />
+                  Add Folders
+                </Button>
+              </div>
+            </Card>
+          ) : (
+            <Card className="overflow-hidden border-slate-300">
+              <Table>
+                <TableHeader>
+                  <TableRow>
+                    <TableHead>File / Folder</TableHead>
+                    <TableHead>Type</TableHead>
+                    <TableHead>Source Path</TableHead>
+                    <TableHead>Status & Last Backup</TableHead>
+                    <TableHead className="text-right">Actions</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {backup.items.map((item) => {
+                    const isFolder = item.kind === 'folder';
+                    const isBusy = busyId === item.id || busyId === 'all';
+                    const canBrowse = isFolder && (!isEmployee || item.backedUp);
+                    return (
+                      <TableRow
+                        key={item.id}
+                        className={cn(item.backedUp && 'bg-emerald-50/25')}
+                      >
+                        <TableCell>
+                          {canBrowse ? (
+                            <button
+                              type="button"
+                              onClick={() => handleOpenFolder(item)}
+                              title="Open folder to browse and download specific files"
+                              className="group flex cursor-pointer items-center gap-2.5 text-left"
                             >
-                              <CheckCircle2 size={13} className="text-emerald-600" />
+                              <div className="relative flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-amber-50">
+                                <Folder size={17} className="text-amber-600" />
+                                {item.backedUp && (
+                                  <span
+                                    title="Backed up"
+                                    className="absolute -bottom-1 -right-1 flex h-4 w-4 items-center justify-center rounded-full bg-white shadow-xs"
+                                  >
+                                    <CheckCircle2 size={13} className="text-emerald-600" />
+                                  </span>
+                                )}
+                              </div>
+                              <span className="font-semibold text-foreground group-hover:text-primary group-hover:underline">
+                                {item.name}
+                              </span>
+                            </button>
+                          ) : (
+                            <div className="flex items-center gap-2.5">
+                              <div className="relative flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-slate-100">
+                                {isFolder ? (
+                                  <Folder size={17} className="text-amber-600" />
+                                ) : (
+                                  <FileText size={17} className="text-primary" />
+                                )}
+                                {item.backedUp && (
+                                  <span
+                                    title="Backed up"
+                                    className="absolute -bottom-1 -right-1 flex h-4 w-4 items-center justify-center rounded-full bg-white shadow-xs"
+                                  >
+                                    <CheckCircle2 size={13} className="text-emerald-600" />
+                                  </span>
+                                )}
+                              </div>
+                              <span className="font-semibold text-foreground">{item.name}</span>
+                            </div>
+                          )}
+                        </TableCell>
+
+                        <TableCell className="whitespace-nowrap">
+                          <Badge variant="secondary" className="capitalize">
+                            {item.kind}
+                          </Badge>
+                        </TableCell>
+
+                        <TableCell className="max-w-xs">
+                          <div
+                            className="truncate text-xs text-muted-foreground"
+                            title={item.sourcePath}
+                          >
+                            {item.sourcePath}
+                          </div>
+                        </TableCell>
+
+                        <TableCell className="whitespace-nowrap">
+                          {item.backedUp ? (
+                            <div className="flex flex-col gap-0.5">
+                              <span className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-700">
+                                <CheckCircle2 size={13} />
+                                Backed Up
+                              </span>
+                              <span className="text-[11px] text-muted-foreground">
+                                {formatDateTime(item.lastBackedUpAt)}
+                              </span>
+                            </div>
+                          ) : item.lastError ? (
+                            <span
+                              className="inline-flex items-center gap-1 text-xs font-medium text-destructive"
+                              title={item.lastError}
+                            >
+                              <AlertCircle size={13} />
+                              Failed
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
+                              <Clock size={13} />
+                              Not backed up yet
                             </span>
                           )}
-                        </div>
-                        <span className="font-semibold text-foreground">{item.name}</span>
-                      </div>
-                    </TableCell>
+                        </TableCell>
 
-                    <TableCell className="whitespace-nowrap">
-                      <Badge variant="secondary" className="capitalize">
-                        {item.kind}
-                      </Badge>
-                    </TableCell>
-
-                    <TableCell className="max-w-xs">
-                      <div
-                        className="truncate text-xs text-muted-foreground"
-                        title={item.sourcePath}
-                      >
-                        {item.sourcePath}
-                      </div>
-                    </TableCell>
-
-                    <TableCell className="whitespace-nowrap">
-                      {item.backedUp ? (
-                        <div className="flex flex-col gap-0.5">
-                          <span className="inline-flex items-center gap-1 text-xs font-semibold text-emerald-700">
-                            <CheckCircle2 size={13} />
-                            Backed Up
-                          </span>
-                          <span className="text-[11px] text-muted-foreground">
-                            {formatDateTime(item.lastBackedUpAt)}
-                          </span>
-                        </div>
-                      ) : item.lastError ? (
-                        <span
-                          className="inline-flex items-center gap-1 text-xs font-medium text-destructive"
-                          title={item.lastError}
-                        >
-                          <AlertCircle size={13} />
-                          Failed
-                        </span>
-                      ) : (
-                        <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
-                          <Clock size={13} />
-                          Not backed up yet
-                        </span>
-                      )}
-                    </TableCell>
-
-                    <TableCell className="text-right whitespace-nowrap">
-                      <div className="inline-flex items-center gap-1.5">
-                        <Button
-                          type="button"
-                          size="xs"
-                          variant="outline"
-                          disabled={isBusy || (!item.backedUp && isEmployee)}
-                          onClick={() => handleDownloadItem(item.id, item.name)}
-                          title="Download this backup file or folder"
-                        >
-                          <Download size={12} />
-                          Download
-                        </Button>
-                        <Button
-                          type="button"
-                          size="xs"
-                          variant="outline"
-                          disabled={isBusy || (!isEmployee && !backup.destinationPath)}
-                          onClick={() => handleRunItem(item.id, item.name)}
-                          title={isEmployee ? 'Sync changes to Admin now' : 'Backup this item'}
-                        >
-                          <RefreshCw size={12} className={cn(isBusy && 'animate-spin')} />
-                          {isEmployee
-                            ? 'Sync'
-                            : item.backedUp
-                            ? 'Re-backup'
-                            : 'Backup'}
-                        </Button>
-                        <Button
-                          type="button"
-                          size="xs"
-                          variant="ghost"
-                          onClick={() => handleRemove(item.id)}
-                          title="Remove from list"
-                          className="text-slate-400 hover:bg-red-50 hover:text-destructive"
-                        >
-                          <Trash2 size={12} />
-                        </Button>
-                      </div>
-                    </TableCell>
-                  </TableRow>
-                );
-              })}
-            </TableBody>
-          </Table>
-        </Card>
+                        <TableCell className="whitespace-nowrap text-right">
+                          <div className="inline-flex items-center gap-1.5">
+                            {isFolder && (
+                              <Button
+                                type="button"
+                                size="xs"
+                                variant="outline"
+                                disabled={!canBrowse}
+                                onClick={() => handleOpenFolder(item)}
+                                title="Open folder to download specific files"
+                              >
+                                <FolderOpen size={12} />
+                                Open
+                              </Button>
+                            )}
+                            <Button
+                              type="button"
+                              size="xs"
+                              variant="outline"
+                              disabled={isBusy || (!item.backedUp && isEmployee)}
+                              onClick={() => handleDownloadItem(item.id, item.name)}
+                              title="Download this backup file or folder"
+                            >
+                              <Download size={12} />
+                              Download
+                            </Button>
+                            <Button
+                              type="button"
+                              size="xs"
+                              variant="outline"
+                              disabled={isBusy || (!isEmployee && !backup.destinationPath)}
+                              onClick={() => handleRunItem(item.id, item.name)}
+                              title={isEmployee ? 'Sync changes to Admin now' : 'Backup this item'}
+                            >
+                              <RefreshCw size={12} className={cn(isBusy && 'animate-spin')} />
+                              {isEmployee
+                                ? 'Sync'
+                                : item.backedUp
+                                ? 'Re-backup'
+                                : 'Backup'}
+                            </Button>
+                            <Button
+                              type="button"
+                              size="xs"
+                              variant="ghost"
+                              onClick={() => handleRemove(item.id)}
+                              title="Remove from list"
+                              className="text-slate-400 hover:bg-red-50 hover:text-destructive"
+                            >
+                              <Trash2 size={12} />
+                            </Button>
+                          </div>
+                        </TableCell>
+                      </TableRow>
+                    );
+                  })}
+                </TableBody>
+              </Table>
+            </Card>
+          )}
+        </>
       )}
     </section>
   );

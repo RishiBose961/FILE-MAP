@@ -52,6 +52,10 @@ const fileMapApi: FileMapApi = {
   runBackupAll: () => ipcRenderer.invoke('filemap:backup-run-all'),
   downloadBackupItem: (id: string) =>
     ipcRenderer.invoke('filemap:backup-download-item', id),
+  browseBackupFolder: (id: string, subPath = '') =>
+    ipcRenderer.invoke('filemap:backup-browse', id, subPath),
+  downloadBackupEntry: (id: string, relativePath: string, kind: 'file' | 'folder') =>
+    ipcRenderer.invoke('filemap:backup-download-entry', id, relativePath, kind),
   openBackupDestination: () => ipcRenderer.invoke('filemap:backup-open-dest'),
   onBackupUpdated: (cb: (backup: BackupData) => void) => {
     const listener = (_event: Electron.IpcRendererEvent, backup: BackupData) =>
