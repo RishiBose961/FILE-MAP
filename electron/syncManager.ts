@@ -4,13 +4,12 @@ import { createReadStream, createWriteStream, existsSync, watch, type FSWatcher 
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
-import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import type { ReadableStream as WebReadableStream } from 'node:stream/web';
 import type { BsonStore } from './bsonStore';
 import type {
   BackupBrowseResult,
   BackupData,
+  BackupFileProgressItem,
   BackupFolderEntry,
   BackupItem,
   BackupProgress,
@@ -90,6 +89,751 @@ export async function listBackupDirectoryEntries(
   return { entries, subPath };
 }
 
+export interface CollectedBackupFile {
+  fullPath: string;
+  relativePath: string; // POSIX relative path starting with baseName (or empty if baseName is '')
+  sizeBytes: number;
+  mtimeMs: number;
+}
+
+export interface CollectBackupResult {
+  files: CollectedBackupFile[];
+  emptyDirs: string[];
+  totalBytes: number;
+  scanErrors: { path: string; error: string }[];
+}
+
+export interface BatchFailure {
+  name: string;
+  error: string;
+}
+
+function getErrorCode(err: unknown): string {
+  if (err && typeof err === 'object') {
+    const rec = err as { code?: unknown; cause?: { code?: unknown } };
+    if (typeof rec.code === 'string') return rec.code;
+    if (rec.cause && typeof rec.cause.code === 'string') return rec.cause.code;
+  }
+  return '';
+}
+
+function getErrorMessage(err: unknown): string {
+  if (err instanceof Error) return err.message;
+  return String(err ?? 'Unknown error');
+}
+
+export function isTransientError(err: unknown): boolean {
+  const code = getErrorCode(err);
+  if (
+    [
+      'EBUSY',
+      'EAGAIN',
+      'EMFILE',
+      'ENFILE',
+      'ECONNRESET',
+      'ETIMEDOUT',
+      'EPIPE',
+      'ECONNABORTED',
+      'ECONNREFUSED',
+      'UND_ERR_SOCKET',
+      'UND_ERR_CONNECT_TIMEOUT',
+      'UND_ERR_HEADERS_TIMEOUT',
+      'UND_ERR_BODY_TIMEOUT',
+      'ABORT_ERR',
+    ].includes(code)
+  ) {
+    return true;
+  }
+  const msg = getErrorMessage(err).toLowerCase();
+  return (
+    msg.includes('fetch failed') ||
+    msg.includes('socket hang up') ||
+    msg.includes('timeout') ||
+    msg.includes('timed out') ||
+    msg.includes('terminated') ||
+    msg.includes('econnreset') ||
+    msg.includes('ebusy') ||
+    msg.includes('http 500') ||
+    msg.includes('http 502') ||
+    msg.includes('http 503') ||
+    msg.includes('http 504')
+  );
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function yieldEventLoop(): Promise<void> {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
+function upsertRecentFile(
+  recent: BackupFileProgressItem[],
+  entry: BackupFileProgressItem,
+  maxItems = 14
+): BackupFileProgressItem[] {
+  const without = recent.filter((r) => r.name !== entry.name);
+  const next = [entry, ...without];
+  if (next.length <= maxItems) return next;
+  // Keep active item first and keep most recent items capped
+  const active = next.filter((r) => r.status === 'active');
+  const rest = next.filter((r) => r.status !== 'active').slice(0, Math.max(0, maxItems - active.length));
+  return [...active, ...rest];
+}
+
+export async function withRetry<T>(
+  fn: () => Promise<T>,
+  maxRetries = 3
+): Promise<T> {
+  let attempt = 0;
+  for (;;) {
+    try {
+      return await fn();
+    } catch (err) {
+      attempt += 1;
+      if (attempt >= maxRetries || !isTransientError(err)) {
+        throw err;
+      }
+      const delayMs = attempt === 1 ? 300 : attempt === 2 ? 900 : 2000;
+      await sleep(delayMs);
+    }
+  }
+}
+
+export function formatBatchErrorSummary(
+  totalFiles: number,
+  succeeded: number,
+  failed: BatchFailure[]
+): string | null {
+  if (failed.length === 0) return null;
+  const first = failed[0];
+  return `${succeeded}/${totalFiles} completed, ${failed.length} failed (first: ${first.name} — ${first.error})`;
+}
+
+export async function shouldSkipUnchangedFile(
+  targetPath: string,
+  srcSize: number,
+  srcMtimeMs: number
+): Promise<boolean> {
+  try {
+    const stat = await fs.stat(targetPath);
+    if (!stat.isFile()) return false;
+    return stat.size === srcSize && Math.abs(stat.mtimeMs - srcMtimeMs) < 2000;
+  } catch {
+    return false;
+  }
+}
+
+export async function collectBackupFiles(
+  sourcePath: string,
+  baseName: string,
+  onProgress?: (count: number, currentPath: string) => void
+): Promise<CollectBackupResult> {
+  const files: CollectedBackupFile[] = [];
+  const emptyDirs: string[] = [];
+  const scanErrors: { path: string; error: string }[] = [];
+  let totalBytes = 0;
+  let lastEmitAt = 0;
+  let visitedCount = 0;
+  const cleanBase = normalizePosixSubPath(baseName);
+
+  const walk = async (currentFull: string, currentRel: string): Promise<void> => {
+    visitedCount += 1;
+    if (visitedCount % 50 === 0) {
+      await yieldEventLoop();
+    }
+
+    let stat;
+    try {
+      // lstat avoids following symlinks / Windows junctions into infinite loops
+      stat = await fs.lstat(currentFull);
+    } catch (err) {
+      scanErrors.push({ path: currentRel || currentFull, error: getErrorMessage(err) });
+      return;
+    }
+
+    if (stat.isSymbolicLink()) {
+      return;
+    }
+
+    if (stat.isFile()) {
+      files.push({
+        fullPath: currentFull,
+        relativePath: currentRel,
+        sizeBytes: stat.size,
+        mtimeMs: stat.mtimeMs,
+      });
+      totalBytes += stat.size;
+      const now = Date.now();
+      if (onProgress && (files.length === 1 || now - lastEmitAt >= 100)) {
+        lastEmitAt = now;
+        onProgress(files.length, currentRel);
+      }
+      return;
+    }
+
+    if (!stat.isDirectory()) return;
+
+    let dirents;
+    try {
+      dirents = await fs.readdir(currentFull, { withFileTypes: true });
+    } catch (err) {
+      scanErrors.push({ path: currentRel || currentFull, error: getErrorMessage(err) });
+      return;
+    }
+
+    if (dirents.length === 0) {
+      if (currentRel) emptyDirs.push(currentRel);
+      return;
+    }
+
+    for (const entry of dirents) {
+      if (entry.isSymbolicLink()) continue;
+      const childFull = path.join(currentFull, entry.name);
+      const childRel = currentRel ? `${currentRel}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) {
+        await walk(childFull, childRel);
+      } else if (entry.isFile()) {
+        visitedCount += 1;
+        if (visitedCount % 50 === 0) {
+          await yieldEventLoop();
+        }
+        try {
+          const fileStat = await fs.lstat(childFull);
+          if (fileStat.isSymbolicLink() || !fileStat.isFile()) continue;
+          files.push({
+            fullPath: childFull,
+            relativePath: childRel,
+            sizeBytes: fileStat.size,
+            mtimeMs: fileStat.mtimeMs,
+          });
+          totalBytes += fileStat.size;
+          const now = Date.now();
+          if (onProgress && (files.length === 1 || now - lastEmitAt >= 100)) {
+            lastEmitAt = now;
+            onProgress(files.length, childRel);
+          }
+        } catch (err) {
+          scanErrors.push({ path: childRel, error: getErrorMessage(err) });
+        }
+      }
+    }
+  };
+
+  await walk(sourcePath, cleanBase);
+  return { files, emptyDirs, totalBytes, scanErrors };
+}
+
+async function copySingleFileWithProgress(
+  srcPath: string,
+  tmpPath: string,
+  onBytes?: (bytesCopied: number) => void
+): Promise<void> {
+  await new Promise<void>((resolve, reject) => {
+    let settled = false;
+    let bytesCopied = 0;
+    const rs = createReadStream(srcPath, { highWaterMark: 64 * 1024 });
+    const ws = createWriteStream(tmpPath);
+
+    const finish = (err?: unknown) => {
+      if (settled) return;
+      settled = true;
+      if (err) {
+        rs.destroy();
+        ws.destroy();
+        reject(err);
+      } else {
+        resolve();
+      }
+    };
+
+    rs.on('data', (chunk) => {
+      bytesCopied += typeof chunk === 'string' ? Buffer.byteLength(chunk) : chunk.length;
+      if (onBytes) onBytes(bytesCopied);
+    });
+    rs.on('error', finish);
+    ws.on('error', finish);
+    ws.on('finish', () => finish());
+    rs.pipe(ws);
+  });
+}
+
+let tempCounter = 0;
+function makeTempPartPath(targetPath: string): string {
+  tempCounter += 1;
+  return `${targetPath}.${process.pid}.${tempCounter}.filemap.part`;
+}
+
+export async function runWithConcurrency<T>(
+  items: T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<void>
+): Promise<void> {
+  if (items.length === 0) return;
+  let nextIndex = 0;
+  const workerCount = Math.max(1, Math.min(concurrency, items.length));
+  const runners = Array.from({ length: workerCount }, async () => {
+    for (;;) {
+      const idx = nextIndex;
+      nextIndex += 1;
+      if (idx >= items.length) return;
+      await worker(items[idx], idx);
+    }
+  });
+  await Promise.all(runners);
+}
+
+export async function copyBackupPathWithProgress(options: {
+  srcPath: string;
+  destPath: string;
+  itemId: string;
+  itemName: string;
+  mode: 'backup' | 'download';
+  onProgress: (progress: BackupProgress) => void;
+}): Promise<{
+  ok: boolean;
+  totalFiles: number;
+  copiedFiles: number;
+  skippedFiles: number;
+  failedFiles: BatchFailure[];
+  errorSummary: string | null;
+}> {
+  const { srcPath, destPath, itemId, itemName, mode, onProgress } = options;
+
+  onProgress({
+    itemId,
+    itemName,
+    mode,
+    doneFiles: 0,
+    totalFiles: 0,
+    percent: 0,
+    phase: 'scanning',
+    currentFile: 'Scanning files...',
+    failedFiles: 0,
+    skippedFiles: 0,
+    bytesDone: 0,
+    totalBytes: 0,
+  });
+
+  const srcStat = await fs.stat(srcPath);
+  const failedFiles: BatchFailure[] = [];
+
+  if (srcStat.isFile()) {
+    const fileName = path.basename(srcPath);
+    let lastEmitAt = 0;
+    onProgress({
+      itemId,
+      itemName,
+      mode,
+      doneFiles: 0,
+      totalFiles: 1,
+      percent: 0,
+      phase: 'transferring',
+      currentFile: fileName,
+      currentFilePercent: 0,
+      currentFileBytesDone: 0,
+      currentFileTotalBytes: srcStat.size,
+      failedFiles: 0,
+      skippedFiles: 0,
+      bytesDone: 0,
+      totalBytes: srcStat.size,
+      recentFiles: [
+        {
+          name: fileName,
+          status: 'active',
+          percent: 0,
+          sizeBytes: srcStat.size,
+          bytesDone: 0,
+        },
+      ],
+    });
+    const skipped = await shouldSkipUnchangedFile(destPath, srcStat.size, srcStat.mtimeMs);
+    if (skipped) {
+      onProgress({
+        itemId,
+        itemName,
+        mode,
+        doneFiles: 1,
+        totalFiles: 1,
+        percent: 100,
+        phase: 'transferring',
+        currentFile: fileName,
+        currentFilePercent: 100,
+        currentFileBytesDone: srcStat.size,
+        currentFileTotalBytes: srcStat.size,
+        failedFiles: 0,
+        skippedFiles: 1,
+        bytesDone: srcStat.size,
+        totalBytes: srcStat.size,
+        recentFiles: [
+          {
+            name: fileName,
+            status: 'skipped',
+            percent: 100,
+            sizeBytes: srcStat.size,
+            bytesDone: srcStat.size,
+          },
+        ],
+      });
+      return {
+        ok: true,
+        totalFiles: 1,
+        copiedFiles: 0,
+        skippedFiles: 1,
+        failedFiles: [],
+        errorSummary: null,
+      };
+    }
+
+    try {
+      await fs.mkdir(path.dirname(destPath), { recursive: true });
+      await withRetry(async () => {
+        const tmpPath = makeTempPartPath(destPath);
+        try {
+          await copySingleFileWithProgress(srcPath, tmpPath, (bytesCopied) => {
+            const now = Date.now();
+            if (now - lastEmitAt < 80 && bytesCopied < srcStat.size) return;
+            lastEmitAt = now;
+            const filePct =
+              srcStat.size > 0
+                ? Math.min(100, Math.round((bytesCopied / srcStat.size) * 100))
+                : 100;
+            onProgress({
+              itemId,
+              itemName,
+              mode,
+              doneFiles: 0,
+              totalFiles: 1,
+              percent: filePct,
+              phase: 'transferring',
+              currentFile: fileName,
+              currentFilePercent: filePct,
+              currentFileBytesDone: bytesCopied,
+              currentFileTotalBytes: srcStat.size,
+              failedFiles: 0,
+              skippedFiles: 0,
+              bytesDone: bytesCopied,
+              totalBytes: srcStat.size,
+              recentFiles: [
+                {
+                  name: fileName,
+                  status: 'active',
+                  percent: filePct,
+                  sizeBytes: srcStat.size,
+                  bytesDone: bytesCopied,
+                },
+              ],
+            });
+          });
+          const mtime = new Date(srcStat.mtimeMs);
+          await fs.utimes(tmpPath, mtime, mtime).catch(() => {});
+          await fs.rename(tmpPath, destPath);
+        } catch (err) {
+          await fs.unlink(tmpPath).catch(() => {});
+          throw err;
+        }
+      }, 2);
+      onProgress({
+        itemId,
+        itemName,
+        mode,
+        doneFiles: 1,
+        totalFiles: 1,
+        percent: 100,
+        phase: 'transferring',
+        currentFile: fileName,
+        currentFilePercent: 100,
+        currentFileBytesDone: srcStat.size,
+        currentFileTotalBytes: srcStat.size,
+        failedFiles: 0,
+        skippedFiles: 0,
+        bytesDone: srcStat.size,
+        totalBytes: srcStat.size,
+        recentFiles: [
+          {
+            name: fileName,
+            status: 'done',
+            percent: 100,
+            sizeBytes: srcStat.size,
+            bytesDone: srcStat.size,
+          },
+        ],
+      });
+      return {
+        ok: true,
+        totalFiles: 1,
+        copiedFiles: 1,
+        skippedFiles: 0,
+        failedFiles: [],
+        errorSummary: null,
+      };
+    } catch (err) {
+      const msg = getErrorMessage(err);
+      failedFiles.push({ name: fileName, error: msg });
+      onProgress({
+        itemId,
+        itemName,
+        mode,
+        doneFiles: 1,
+        totalFiles: 1,
+        percent: 100,
+        phase: 'transferring',
+        currentFile: fileName,
+        currentFilePercent: 0,
+        currentFileBytesDone: 0,
+        currentFileTotalBytes: srcStat.size,
+        failedFiles: 1,
+        skippedFiles: 0,
+        bytesDone: srcStat.size,
+        totalBytes: srcStat.size,
+        recentFiles: [
+          {
+            name: fileName,
+            status: 'failed',
+            percent: 0,
+            sizeBytes: srcStat.size,
+            bytesDone: 0,
+            error: msg,
+          },
+        ],
+      });
+      return {
+        ok: false,
+        totalFiles: 1,
+        copiedFiles: 0,
+        skippedFiles: 0,
+        failedFiles,
+        errorSummary: msg,
+      };
+    }
+  }
+
+  // Folder copy with per-file progress, skip-unchanged, retry, and fault tolerance
+  const scan = await collectBackupFiles(srcPath, '', (count, currentPath) => {
+    onProgress({
+      itemId,
+      itemName,
+      mode,
+      doneFiles: 0,
+      totalFiles: count,
+      percent: 0,
+      phase: 'scanning',
+      currentFile: currentPath,
+      failedFiles: 0,
+      skippedFiles: 0,
+      bytesDone: 0,
+      totalBytes: 0,
+    });
+  });
+
+  for (const se of scan.scanErrors) {
+    failedFiles.push({ name: se.path, error: se.error });
+  }
+
+  await fs.mkdir(destPath, { recursive: true });
+  const createdDirs = new Set<string>([path.resolve(destPath)]);
+
+  for (const emptyRel of scan.emptyDirs) {
+    const dirFull = resolveSafePath(destPath, emptyRel);
+    if (dirFull && !createdDirs.has(dirFull)) {
+      await fs.mkdir(dirFull, { recursive: true }).catch(() => {});
+      createdDirs.add(dirFull);
+    }
+  }
+
+  const totalFiles = scan.files.length;
+  const totalBytes = scan.totalBytes;
+  if (totalFiles === 0) {
+    const summary = formatBatchErrorSummary(
+      scan.scanErrors.length,
+      0,
+      failedFiles
+    );
+    onProgress({
+      itemId,
+      itemName,
+      mode,
+      doneFiles: 0,
+      totalFiles: 0,
+      percent: 100,
+      phase: 'transferring',
+      currentFile: '',
+      failedFiles: failedFiles.length,
+      skippedFiles: 0,
+      bytesDone: 0,
+      totalBytes: 0,
+    });
+    return {
+      ok: failedFiles.length === 0,
+      totalFiles: 0,
+      copiedFiles: 0,
+      skippedFiles: 0,
+      failedFiles,
+      errorSummary: summary,
+    };
+  }
+
+  let doneFiles = 0;
+  let copiedFiles = 0;
+  let skippedFiles = 0;
+  let bytesDone = 0;
+  let lastEmitAt = 0;
+  let recentFiles: BackupFileProgressItem[] = [];
+
+  const emitProgress = (
+    currentFile: string,
+    currentFileBytesDone: number,
+    currentFileTotalBytes: number,
+    force = false
+  ) => {
+    const now = Date.now();
+    if (!force && now - lastEmitAt < 80) return;
+    lastEmitAt = now;
+    const filePct =
+      currentFileTotalBytes > 0
+        ? Math.min(100, Math.round((currentFileBytesDone / currentFileTotalBytes) * 100))
+        : 100;
+    const overallPct = Math.min(100, Math.round((doneFiles / totalFiles) * 100));
+    onProgress({
+      itemId,
+      itemName,
+      mode,
+      doneFiles,
+      totalFiles,
+      percent: overallPct,
+      phase: 'transferring',
+      currentFile,
+      currentFilePercent: filePct,
+      currentFileBytesDone,
+      currentFileTotalBytes,
+      failedFiles: failedFiles.length,
+      skippedFiles,
+      bytesDone,
+      totalBytes,
+      recentFiles,
+    });
+  };
+
+  for (const file of scan.files) {
+    await yieldEventLoop();
+
+    const targetFile = resolveSafePath(destPath, file.relativePath);
+    if (!targetFile) {
+      failedFiles.push({ name: file.relativePath, error: 'Invalid destination path' });
+      recentFiles = upsertRecentFile(recentFiles, {
+        name: file.relativePath,
+        status: 'failed',
+        percent: 0,
+        sizeBytes: file.sizeBytes,
+        bytesDone: 0,
+        error: 'Invalid destination path',
+      });
+      doneFiles += 1;
+      bytesDone += file.sizeBytes;
+      emitProgress(file.relativePath, 0, file.sizeBytes, doneFiles === totalFiles);
+      continue;
+    }
+
+    const skipped = await shouldSkipUnchangedFile(targetFile, file.sizeBytes, file.mtimeMs);
+    if (skipped) {
+      skippedFiles += 1;
+      recentFiles = upsertRecentFile(recentFiles, {
+        name: file.relativePath,
+        status: 'skipped',
+        percent: 100,
+        sizeBytes: file.sizeBytes,
+        bytesDone: file.sizeBytes,
+      });
+      doneFiles += 1;
+      bytesDone += file.sizeBytes;
+      emitProgress(file.relativePath, file.sizeBytes, file.sizeBytes, doneFiles === 1 || doneFiles === totalFiles);
+      continue;
+    }
+
+    recentFiles = upsertRecentFile(recentFiles, {
+      name: file.relativePath,
+      status: 'active',
+      percent: file.sizeBytes === 0 ? 100 : 0,
+      sizeBytes: file.sizeBytes,
+      bytesDone: 0,
+    });
+    emitProgress(file.relativePath, 0, file.sizeBytes, doneFiles === 0);
+
+    const parentDir = path.dirname(targetFile);
+    try {
+      if (!createdDirs.has(parentDir)) {
+        await fs.mkdir(parentDir, { recursive: true });
+        createdDirs.add(parentDir);
+      }
+      await withRetry(async () => {
+        const tmpPath = makeTempPartPath(targetFile);
+        try {
+          await copySingleFileWithProgress(file.fullPath, tmpPath, (copied) => {
+            const pct =
+              file.sizeBytes > 0
+                ? Math.min(100, Math.round((copied / file.sizeBytes) * 100))
+                : 100;
+            recentFiles = upsertRecentFile(recentFiles, {
+              name: file.relativePath,
+              status: 'active',
+              percent: pct,
+              sizeBytes: file.sizeBytes,
+              bytesDone: copied,
+            });
+            emitProgress(file.relativePath, copied, file.sizeBytes, false);
+          });
+          const mtime = new Date(file.mtimeMs);
+          await fs.utimes(tmpPath, mtime, mtime).catch(() => {});
+          await fs.rename(tmpPath, targetFile);
+        } catch (err) {
+          await fs.unlink(tmpPath).catch(() => {});
+          throw err;
+        }
+      }, 2);
+      copiedFiles += 1;
+      recentFiles = upsertRecentFile(recentFiles, {
+        name: file.relativePath,
+        status: 'done',
+        percent: 100,
+        sizeBytes: file.sizeBytes,
+        bytesDone: file.sizeBytes,
+      });
+    } catch (err) {
+      const msg = getErrorMessage(err);
+      failedFiles.push({ name: file.relativePath, error: msg });
+      recentFiles = upsertRecentFile(recentFiles, {
+        name: file.relativePath,
+        status: 'failed',
+        percent: 0,
+        sizeBytes: file.sizeBytes,
+        bytesDone: 0,
+        error: msg,
+      });
+    }
+
+    doneFiles += 1;
+    bytesDone += file.sizeBytes;
+    emitProgress(file.relativePath, file.sizeBytes, file.sizeBytes, doneFiles === 1 || doneFiles === totalFiles);
+  }
+
+  const succeeded = copiedFiles + skippedFiles;
+  const errorSummary = formatBatchErrorSummary(
+    totalFiles + scan.scanErrors.length,
+    succeeded,
+    failedFiles
+  );
+
+  return {
+    ok: failedFiles.length === 0,
+    totalFiles,
+    copiedFiles,
+    skippedFiles,
+    failedFiles,
+    errorSummary,
+  };
+}
+
 function getLocalLanIps(): string[] {
   const nets = os.networkInterfaces();
   const ips: string[] = [];
@@ -128,6 +872,44 @@ export class SyncManager {
   private readonly connectedClients = new Map<string, ConnectedClient>();
   private readonly watchers = new Map<string, FSWatcher>();
   private readonly watchTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly uploadCooldownUntil = new Map<string, number>();
+  private lastStatusEmitAt = 0;
+  private emitStatusTimer: ReturnType<typeof setTimeout> | null = null;
+  private progressClearTimer: ReturnType<typeof setTimeout> | null = null;
+
+  private emitProgressSafe(progress: BackupProgress | null): void {
+    if (this.progressClearTimer) {
+      clearTimeout(this.progressClearTimer);
+      this.progressClearTimer = null;
+    }
+    this.onBackupProgress(progress);
+  }
+
+  private scheduleClearProgress(delayMs = 1200): void {
+    if (this.progressClearTimer) {
+      clearTimeout(this.progressClearTimer);
+    }
+    this.progressClearTimer = setTimeout(() => {
+      this.progressClearTimer = null;
+      this.onBackupProgress(null);
+    }, delayMs);
+  }
+
+  private emitStatusThrottled(): void {
+    const now = Date.now();
+    if (now - this.lastStatusEmitAt >= 500) {
+      this.lastStatusEmitAt = now;
+      void this.emitStatus();
+      return;
+    }
+    if (!this.emitStatusTimer) {
+      this.emitStatusTimer = setTimeout(() => {
+        this.emitStatusTimer = null;
+        this.lastStatusEmitAt = Date.now();
+        void this.emitStatus();
+      }, Math.max(50, 500 - (now - this.lastStatusEmitAt)));
+    }
+  }
 
   private recordClient(req: http.IncomingMessage, lastAction: string): void {
     const rawIp = req.socket.remoteAddress ?? 'unknown';
@@ -163,6 +945,14 @@ export class SyncManager {
   async dispose(): Promise<void> {
     this.stopPolling();
     this.stopWatchers();
+    if (this.emitStatusTimer) {
+      clearTimeout(this.emitStatusTimer);
+      this.emitStatusTimer = null;
+    }
+    if (this.progressClearTimer) {
+      clearTimeout(this.progressClearTimer);
+      this.progressClearTimer = null;
+    }
     await this.stopServer();
   }
 
@@ -194,8 +984,10 @@ export class SyncManager {
           if (existingTimer) clearTimeout(existingTimer);
           const timer = setTimeout(() => {
             this.watchTimers.delete(item.id);
+            if (this.uploading) return;
+            if ((this.uploadCooldownUntil.get(item.id) ?? 0) > Date.now()) return;
             void this.forceUploadItem(item.id);
-          }, 1200);
+          }, 1500);
           this.watchTimers.set(item.id, timer);
         });
         this.watchers.set(item.id, watcher);
@@ -336,7 +1128,53 @@ export class SyncManager {
           return;
         }
 
+        if (req.method === 'POST' && url === '/api/backup/check') {
+          this.recordClient(req, 'Checking backup files');
+          const backup = await this.store.loadBackupData();
+          if (!backup.destinationPath) {
+            req.resume();
+            res.writeHead(400, { 'Content-Type': 'application/json', 'Connection': 'close' });
+            res.end(
+              JSON.stringify({
+                error: 'Admin has not selected a backup destination folder yet.',
+              })
+            );
+            return;
+          }
+          const chunks: Buffer[] = [];
+          for await (const chunk of req) {
+            chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+          }
+          const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+            files?: { relativePath?: string; sizeBytes?: number; mtimeMs?: number }[];
+          };
+          const list = Array.isArray(body.files) ? body.files : [];
+          const skip: string[] = [];
+          for (let i = 0; i < list.length; i += 1) {
+            if (i > 0 && i % 100 === 0) {
+              await yieldEventLoop();
+            }
+            const f = list[i];
+            if (!f.relativePath) continue;
+            const targetPath = resolveSafePath(backup.destinationPath, f.relativePath);
+            if (!targetPath) continue;
+            if (
+              typeof f.sizeBytes === 'number' &&
+              typeof f.mtimeMs === 'number' &&
+              (await shouldSkipUnchangedFile(targetPath, f.sizeBytes, f.mtimeMs))
+            ) {
+              skip.push(f.relativePath);
+            }
+          }
+          res.writeHead(200, { 'Content-Type': 'application/json', 'Connection': 'close' });
+          res.end(JSON.stringify({ ok: true, skip }));
+          return;
+        }
+
         if (req.method === 'POST' && url === '/api/backup/upload') {
+          req.setTimeout(30000, () => {
+            req.destroy(new Error('Upload request timed out on Admin'));
+          });
           this.recordClient(req, 'Uploading backup file');
           const rawRel = req.headers['x-relative-path'];
           const relPath = decodeURIComponent(
@@ -345,7 +1183,8 @@ export class SyncManager {
 
           const backup = await this.store.loadBackupData();
           if (!backup.destinationPath) {
-            res.writeHead(400, { 'Content-Type': 'application/json' });
+            req.resume();
+            res.writeHead(400, { 'Content-Type': 'application/json', 'Connection': 'close' });
             res.end(
               JSON.stringify({
                 error: 'Admin has not selected a backup destination folder yet.',
@@ -354,24 +1193,67 @@ export class SyncManager {
             return;
           }
 
-          if (!relPath || relPath.includes('..')) {
-            res.writeHead(400, { 'Content-Type': 'application/json' });
+          const targetPath = relPath ? resolveSafePath(backup.destinationPath, relPath) : null;
+          if (!targetPath) {
+            req.resume();
+            res.writeHead(400, { 'Content-Type': 'application/json', 'Connection': 'close' });
             res.end(JSON.stringify({ error: 'Invalid relative file path' }));
             return;
           }
 
-          const targetPath = path.join(backup.destinationPath, relPath);
-          await fs.mkdir(path.dirname(targetPath), { recursive: true });
+          const rawSize = Array.isArray(req.headers['x-file-size'])
+            ? req.headers['x-file-size'][0]
+            : req.headers['x-file-size'];
+          const rawMtime = Array.isArray(req.headers['x-file-mtime'])
+            ? req.headers['x-file-mtime'][0]
+            : req.headers['x-file-mtime'];
+          const skipIfMatch = req.headers['x-skip-if-match'] === '1';
+          const srcSize = rawSize !== undefined ? Number(rawSize) : NaN;
+          const srcMtimeMs = rawMtime !== undefined ? Number(rawMtime) : NaN;
 
-          const chunks: Buffer[] = [];
-          for await (const chunk of req) {
-            chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+          if (
+            skipIfMatch &&
+            Number.isFinite(srcSize) &&
+            Number.isFinite(srcMtimeMs) &&
+            (await shouldSkipUnchangedFile(targetPath, srcSize, srcMtimeMs))
+          ) {
+            req.resume();
+            this.emitStatusThrottled();
+            res.writeHead(200, { 'Content-Type': 'application/json', 'Connection': 'close' });
+            res.end(JSON.stringify({ ok: true, skipped: true, targetPath }));
+            return;
           }
-          await fs.writeFile(targetPath, Buffer.concat(chunks));
-          void this.emitStatus();
 
-          res.writeHead(200, { 'Content-Type': 'application/json' });
-          res.end(JSON.stringify({ ok: true, targetPath }));
+          await fs.mkdir(path.dirname(targetPath), { recursive: true });
+          const tmpPath = makeTempPartPath(targetPath);
+          const ws = createWriteStream(tmpPath);
+          const onAborted = () => {
+            ws.destroy(new Error('Client aborted upload'));
+          };
+          req.once('aborted', onAborted);
+          try {
+            await pipeline(req, ws);
+            req.off('aborted', onAborted);
+            if (Number.isFinite(srcMtimeMs) && srcMtimeMs > 0) {
+              const mtime = new Date(srcMtimeMs);
+              await fs.utimes(tmpPath, mtime, mtime).catch(() => {});
+            }
+            await withRetry(() => fs.rename(tmpPath, targetPath), 3);
+            this.emitStatusThrottled();
+            res.writeHead(200, { 'Content-Type': 'application/json', 'Connection': 'close' });
+            res.end(JSON.stringify({ ok: true, skipped: false, targetPath }));
+          } catch (uploadErr) {
+            req.off('aborted', onAborted);
+            await fs.unlink(tmpPath).catch(() => {});
+            if (!res.headersSent) {
+              res.writeHead(500, { 'Content-Type': 'application/json', 'Connection': 'close' });
+              res.end(
+                JSON.stringify({
+                  error: getErrorMessage(uploadErr),
+                })
+              );
+            }
+          }
           return;
         }
 
@@ -453,17 +1335,26 @@ export class SyncManager {
             res.end(JSON.stringify({ error: 'Invalid backup subfolder path' }));
             return;
           }
-          const baseName = subPath ? path.join(item.name, ...subPath.split('/')) : item.name;
-          const files = await this.collectFiles(scanTarget, baseName);
-          const entryPaths = (await this.collectFiles(scanTarget, subPath)).map((f) =>
-            normalizePosixSubPath(f.relativePath)
+          const scan = await collectBackupFiles(scanTarget, subPath);
+          const entryPaths = scan.files.map((f) => normalizePosixSubPath(f.relativePath));
+          const files = entryPaths.map((ep) =>
+            ep ? path.join(item.name, ...ep.split('/')) : item.name
           );
+          const fileMeta = scan.files.map((f) => ({
+            entryPath: normalizePosixSubPath(f.relativePath),
+            sizeBytes: f.sizeBytes,
+            mtimeMs: f.mtimeMs,
+          }));
+          this.emitStatusThrottled();
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(
             JSON.stringify({
               ok: true,
-              files: files.map((f) => f.relativePath),
+              files,
               entryPaths,
+              fileMeta,
+              emptyDirs: scan.emptyDirs,
+              totalBytes: scan.totalBytes,
             })
           );
           return;
@@ -518,7 +1409,9 @@ export class SyncManager {
           res.writeHead(200, {
             'Content-Type': 'application/octet-stream',
             'Content-Length': stat.size,
+            'x-file-mtime': String(Math.round(stat.mtimeMs)),
           });
+          this.emitStatusThrottled();
           createReadStream(fullPath)
             .on('error', () => {
               if (!res.headersSent) {
@@ -540,6 +1433,8 @@ export class SyncManager {
           }
           const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
             itemId?: string;
+            lastError?: string | null;
+            partial?: boolean;
           };
           const backup = await this.store.loadBackupData();
           const now = new Date().toISOString();
@@ -547,12 +1442,12 @@ export class SyncManager {
             item.id === body.itemId
               ? {
                   ...item,
-                  backedUp: true,
+                  backedUp: body.partial ? false : true,
                   lastBackedUpAt: now,
                   backupTargetPath: backup.destinationPath
                     ? path.join(backup.destinationPath, item.name)
                     : item.backupTargetPath,
-                  lastError: null,
+                  lastError: body.lastError ?? null,
                 }
               : item
           );
@@ -614,6 +1509,9 @@ export class SyncManager {
       }
     });
 
+    srv.keepAliveTimeout = 60000;
+    srv.headersTimeout = 65000;
+
     await new Promise<void>((resolve) => {
       srv.on('error', (err) => {
         this.lastError = err.message;
@@ -627,84 +1525,520 @@ export class SyncManager {
     });
   }
 
-  private async collectFiles(
-    sourcePath: string,
-    baseName: string
-  ): Promise<{ fullPath: string; relativePath: string }[]> {
-    const stat = await fs.stat(sourcePath);
-    if (!stat.isDirectory()) {
-      return [{ fullPath: sourcePath, relativePath: baseName }];
-    }
-    const results: { fullPath: string; relativePath: string }[] = [];
-    const entries = await fs.readdir(sourcePath, { withFileTypes: true });
-    for (const entry of entries) {
-      const childFull = path.join(sourcePath, entry.name);
-      const childRel = path.join(baseName, entry.name);
-      if (entry.isDirectory()) {
-        const sub = await this.collectFiles(childFull, childRel);
-        results.push(...sub);
-      } else if (entry.isFile()) {
-        results.push({ fullPath: childFull, relativePath: childRel });
+  private async fetchSkipSetFromAdmin(
+    baseUrl: string,
+    files: CollectedBackupFile[]
+  ): Promise<Set<string>> {
+    const skipSet = new Set<string>();
+    const CHUNK_SIZE = 500;
+    for (let i = 0; i < files.length; i += CHUNK_SIZE) {
+      const slice = files.slice(i, i + CHUNK_SIZE);
+      try {
+        const res = await fetch(`${baseUrl}/api/backup/check`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'Connection': 'close' },
+          body: JSON.stringify({
+            files: slice.map((f) => ({
+              relativePath: f.relativePath,
+              sizeBytes: f.sizeBytes,
+              mtimeMs: Math.round(f.mtimeMs),
+            })),
+          }),
+          signal: AbortSignal.timeout(30000),
+        });
+        if (res.status === 404) {
+          // Older Admin build without batch check endpoint; fall back cleanly
+          return skipSet;
+        }
+        if (!res.ok) return skipSet;
+        const json = (await res.json()) as { skip?: string[] };
+        if (Array.isArray(json.skip)) {
+          for (const rel of json.skip) {
+            skipSet.add(rel);
+          }
+        }
+      } catch {
+        // Non-fatal; individual upload handles it
+        return skipSet;
       }
     }
-    return results;
+    return skipSet;
   }
 
-  private async uploadSingleItem(item: BackupItem, baseUrl: string): Promise<BackupData | null> {
-    const filesToSend = await this.collectFiles(item.sourcePath, item.name);
-    const totalFiles = Math.max(1, filesToSend.length);
-    let doneFiles = 0;
+  private streamUploadFile(
+    baseUrl: string,
+    itemId: string,
+    file: CollectedBackupFile,
+    onBytes?: (bytesSent: number) => void
+  ): Promise<{ ok: boolean; skipped: boolean }> {
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      let bytesSent = 0;
+      const targetUrl = new URL(`${baseUrl}/api/backup/upload`);
+      const rs = createReadStream(file.fullPath, { highWaterMark: 64 * 1024 });
 
-    this.onBackupProgress({
+      const done = (err?: unknown, result?: { ok: boolean; skipped: boolean }) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(stallTimer);
+        if (err) {
+          rs.destroy();
+          req.destroy();
+          reject(err);
+        } else {
+          resolve(result ?? { ok: true, skipped: false });
+        }
+      };
+
+      const resetStallTimer = () => {
+        clearTimeout(stallTimer);
+        stallTimer = setTimeout(() => {
+          done(new Error(`Upload stalled for ${file.relativePath} (no progress for 25s)`));
+        }, 25000);
+      };
+
+      let stallTimer = setTimeout(() => {
+        done(new Error(`Upload stalled for ${file.relativePath} (no progress for 25s)`));
+      }, 25000);
+
+      const req = http.request(
+        {
+          hostname: targetUrl.hostname,
+          port: targetUrl.port || 80,
+          path: targetUrl.pathname,
+          method: 'POST',
+          agent: false, // Fresh socket per file — eliminates stale keep-alive deadlocks
+          timeout: 25000,
+          headers: {
+            'Connection': 'close',
+            'Content-Type': 'application/octet-stream',
+            'Content-Length': String(file.sizeBytes),
+            'x-item-id': itemId,
+            'x-relative-path': encodeURIComponent(file.relativePath),
+            'x-file-size': String(file.sizeBytes),
+            'x-file-mtime': String(Math.round(file.mtimeMs)),
+            'x-skip-if-match': '0',
+          },
+        },
+        (res) => {
+          const chunks: Buffer[] = [];
+          res.on('data', (chunk) => {
+            resetStallTimer();
+            chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+          });
+          res.on('end', () => {
+            const text = Buffer.concat(chunks).toString('utf8');
+            const status = res.statusCode ?? 0;
+            if (status >= 200 && status < 300) {
+              let skipped = false;
+              try {
+                const parsed = JSON.parse(text) as { skipped?: boolean };
+                skipped = Boolean(parsed.skipped);
+              } catch {
+                // ignore parse errors
+              }
+              done(undefined, { ok: true, skipped });
+            } else {
+              done(new Error(text || `HTTP ${status}`));
+            }
+          });
+          res.on('error', (err) => done(err));
+          res.on('aborted', () => done(new Error('Response aborted by Admin')));
+        }
+      );
+
+      req.on('timeout', () => {
+        done(new Error(`Upload timed out for ${file.relativePath}`));
+      });
+      req.on('error', (err) => done(err));
+
+      rs.on('data', (chunk) => {
+        resetStallTimer();
+        bytesSent += typeof chunk === 'string' ? Buffer.byteLength(chunk) : chunk.length;
+        if (onBytes) onBytes(bytesSent);
+      });
+      rs.on('error', (err) => done(err));
+      rs.pipe(req);
+    });
+  }
+
+  private async streamDownloadFileToPath(
+    urlStr: string,
+    outPath: string,
+    expectedSize?: number,
+    expectedMtimeMs?: number,
+    onBytes?: (bytesReceived: number, totalBytes: number) => void
+  ): Promise<'downloaded' | 'skipped'> {
+    if (
+      expectedSize !== undefined &&
+      expectedMtimeMs !== undefined &&
+      (await shouldSkipUnchangedFile(outPath, expectedSize, expectedMtimeMs))
+    ) {
+      return 'skipped';
+    }
+
+    await fs.mkdir(path.dirname(outPath), { recursive: true });
+    await withRetry(async () => {
+      const tmpPath = makeTempPartPath(outPath);
+      try {
+        const mtimeMs = await new Promise<number | undefined>((resolve, reject) => {
+          let settled = false;
+          let bytesReceived = 0;
+          let totalBytes = expectedSize ?? 0;
+          const urlObj = new URL(urlStr);
+          let ws: ReturnType<typeof createWriteStream> | null = null;
+
+          const done = (err?: unknown, serverMtime?: number) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(stallTimer);
+            if (err) {
+              req.destroy();
+              if (ws) ws.destroy();
+              reject(err);
+            } else {
+              resolve(serverMtime);
+            }
+          };
+
+          const resetStallTimer = () => {
+            clearTimeout(stallTimer);
+            stallTimer = setTimeout(() => {
+              done(new Error('Download stalled (no data for 25s)'));
+            }, 25000);
+          };
+
+          let stallTimer = setTimeout(() => {
+            done(new Error('Download stalled (no data for 25s)'));
+          }, 25000);
+
+          const req = http.get(
+            {
+              hostname: urlObj.hostname,
+              port: urlObj.port || 80,
+              path: `${urlObj.pathname}${urlObj.search}`,
+              agent: false, // Fresh socket per file — no stale keep-alive hangs
+              timeout: 25000,
+              headers: { 'Connection': 'close' },
+            },
+            (res) => {
+              const status = res.statusCode ?? 0;
+              if (status < 200 || status >= 300) {
+                res.resume();
+                done(new Error(`HTTP ${status}`));
+                return;
+              }
+              const cl = Number(res.headers['content-length']);
+              if (Number.isFinite(cl) && cl >= 0) totalBytes = cl;
+              const rawMtime = res.headers['x-file-mtime'];
+              const serverMtime = rawMtime ? Number(rawMtime) : expectedMtimeMs;
+
+              ws = createWriteStream(tmpPath);
+              ws.on('error', (err) => done(err));
+              ws.on('finish', () => done(undefined, serverMtime));
+
+              res.on('data', (chunk) => {
+                resetStallTimer();
+                bytesReceived += Buffer.isBuffer(chunk) ? chunk.length : Buffer.byteLength(chunk);
+                if (onBytes) onBytes(bytesReceived, totalBytes);
+              });
+              res.on('error', (err) => done(err));
+              res.on('aborted', () => done(new Error('Download aborted by Admin')));
+              res.pipe(ws);
+            }
+          );
+
+          req.on('timeout', () => done(new Error('Download timed out')));
+          req.on('error', (err) => done(err));
+        });
+
+        if (mtimeMs && Number.isFinite(mtimeMs) && mtimeMs > 0) {
+          const mtime = new Date(mtimeMs);
+          await fs.utimes(tmpPath, mtime, mtime).catch(() => {});
+        }
+        await withRetry(() => fs.rename(tmpPath, outPath), 3);
+      } catch (err) {
+        await fs.unlink(tmpPath).catch(() => {});
+        throw err;
+      }
+    }, 2);
+    return 'downloaded';
+  }
+
+  private async uploadSingleItem(
+    item: BackupItem,
+    baseUrl: string
+  ): Promise<{ data: BackupData | null; ok: boolean; error?: string }> {
+    this.emitProgressSafe({
+      itemId: item.id,
+      itemName: item.name,
+      mode: 'upload',
+      doneFiles: 0,
+      totalFiles: 0,
+      percent: 0,
+      phase: 'scanning',
+      currentFile: 'Scanning files...',
+      failedFiles: 0,
+      skippedFiles: 0,
+      bytesDone: 0,
+      totalBytes: 0,
+      recentFiles: [],
+    });
+
+    const scan = await collectBackupFiles(item.sourcePath, item.name, (count, currentPath) => {
+      this.emitProgressSafe({
+        itemId: item.id,
+        itemName: item.name,
+        mode: 'upload',
+        doneFiles: 0,
+        totalFiles: count,
+        percent: 0,
+        phase: 'scanning',
+        currentFile: currentPath,
+        failedFiles: 0,
+        skippedFiles: 0,
+        bytesDone: 0,
+        totalBytes: 0,
+        recentFiles: [],
+      });
+    });
+
+    const failedFiles: BatchFailure[] = scan.scanErrors.map((se) => ({
+      name: se.path,
+      error: se.error,
+    }));
+
+    const totalFiles = scan.files.length;
+    const totalBytes = scan.totalBytes;
+
+    if (totalFiles === 0) {
+      const errorSummary = formatBatchErrorSummary(
+        scan.scanErrors.length,
+        0,
+        failedFiles
+      );
+      if (failedFiles.length > 0) {
+        return { data: null, ok: false, error: errorSummary ?? 'No readable files found' };
+      }
+      const doneRes = await fetch(`${baseUrl}/api/backup/mark-done`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Connection': 'close' },
+        body: JSON.stringify({ itemId: item.id, partial: false, lastError: null }),
+        signal: AbortSignal.timeout(15000),
+      });
+      if (doneRes.ok) {
+        const bkpBuf = Buffer.from(await doneRes.arrayBuffer());
+        const updated = BSON.deserialize(bkpBuf) as BackupData;
+        await this.store.saveBackupData(updated);
+        this.onBackupUpdated(updated);
+        return { data: updated, ok: true };
+      }
+      return { data: null, ok: true };
+    }
+
+    // Batch-check which files are already on Admin with matching size & mtime
+    this.emitProgressSafe({
       itemId: item.id,
       itemName: item.name,
       mode: 'upload',
       doneFiles: 0,
       totalFiles,
       percent: 0,
+      phase: 'checking',
+      currentFile: `Checking ${totalFiles.toLocaleString()} files with Admin...`,
+      failedFiles: failedFiles.length,
+      skippedFiles: 0,
+      bytesDone: 0,
+      totalBytes,
+      recentFiles: [],
     });
 
-    for (const f of filesToSend) {
-      const content = await fs.readFile(f.fullPath);
-      const res = await fetch(`${baseUrl}/api/backup/upload`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/octet-stream',
-          'x-item-id': item.id,
-          'x-relative-path': encodeURIComponent(f.relativePath),
-        },
-        body: new Uint8Array(content),
-        signal: AbortSignal.timeout(120000),
-      });
-      if (!res.ok) {
-        const errText = await res.text();
-        throw new Error(errText || `Upload failed (${res.status})`);
-      }
-      doneFiles += 1;
-      this.onBackupProgress({
+    const skipSet = await this.fetchSkipSetFromAdmin(baseUrl, scan.files);
+
+    let doneFiles = 0;
+    let uploadedFiles = 0;
+    let skippedFiles = 0;
+    let bytesDone = 0;
+    let lastEmitAt = 0;
+    let recentFiles: BackupFileProgressItem[] = [];
+
+    const emitProgress = (
+      currentFile: string,
+      currentFileBytesDone: number,
+      currentFileTotalBytes: number,
+      force = false
+    ) => {
+      const now = Date.now();
+      if (!force && now - lastEmitAt < 80) return;
+      lastEmitAt = now;
+      const filePct =
+        currentFileTotalBytes > 0
+          ? Math.min(100, Math.round((currentFileBytesDone / currentFileTotalBytes) * 100))
+          : 100;
+      this.emitProgressSafe({
         itemId: item.id,
         itemName: item.name,
         mode: 'upload',
         doneFiles,
         totalFiles,
-        percent: Math.round((doneFiles / totalFiles) * 100),
+        percent: Math.min(100, Math.round((doneFiles / totalFiles) * 100)),
+        phase: 'transferring',
+        currentFile,
+        currentFilePercent: filePct,
+        currentFileBytesDone,
+        currentFileTotalBytes,
+        failedFiles: failedFiles.length,
+        skippedFiles,
+        bytesDone,
+        totalBytes,
+        recentFiles,
       });
+    };
+
+    // Strictly ONE file at a time — predictable, no socket contention, per-file circle progress!
+    for (const file of scan.files) {
+      await yieldEventLoop();
+
+      if (skipSet.has(file.relativePath)) {
+        skippedFiles += 1;
+        recentFiles = upsertRecentFile(recentFiles, {
+          name: file.relativePath,
+          status: 'skipped',
+          percent: 100,
+          sizeBytes: file.sizeBytes,
+          bytesDone: file.sizeBytes,
+        });
+        doneFiles += 1;
+        bytesDone += file.sizeBytes;
+        emitProgress(
+          file.relativePath,
+          file.sizeBytes,
+          file.sizeBytes,
+          doneFiles === 1 || doneFiles === totalFiles
+        );
+        continue;
+      }
+
+      recentFiles = upsertRecentFile(recentFiles, {
+        name: file.relativePath,
+        status: 'active',
+        percent: file.sizeBytes === 0 ? 100 : 0,
+        sizeBytes: file.sizeBytes,
+        bytesDone: 0,
+      });
+      emitProgress(file.relativePath, 0, file.sizeBytes, true);
+
+      try {
+        const res = await withRetry(
+          () =>
+            this.streamUploadFile(baseUrl, item.id, file, (sent) => {
+              const pct =
+                file.sizeBytes > 0
+                  ? Math.min(100, Math.round((sent / file.sizeBytes) * 100))
+                  : 100;
+              recentFiles = upsertRecentFile(recentFiles, {
+                name: file.relativePath,
+                status: 'active',
+                percent: pct,
+                sizeBytes: file.sizeBytes,
+                bytesDone: sent,
+              });
+              emitProgress(file.relativePath, sent, file.sizeBytes, false);
+            }),
+          2
+        );
+        if (res.skipped) {
+          skippedFiles += 1;
+          recentFiles = upsertRecentFile(recentFiles, {
+            name: file.relativePath,
+            status: 'skipped',
+            percent: 100,
+            sizeBytes: file.sizeBytes,
+            bytesDone: file.sizeBytes,
+          });
+        } else {
+          uploadedFiles += 1;
+          recentFiles = upsertRecentFile(recentFiles, {
+            name: file.relativePath,
+            status: 'done',
+            percent: 100,
+            sizeBytes: file.sizeBytes,
+            bytesDone: file.sizeBytes,
+          });
+        }
+      } catch (err) {
+        const msg = getErrorMessage(err);
+        failedFiles.push({ name: file.relativePath, error: msg });
+        recentFiles = upsertRecentFile(recentFiles, {
+          name: file.relativePath,
+          status: 'failed',
+          percent: 0,
+          sizeBytes: file.sizeBytes,
+          bytesDone: 0,
+          error: msg,
+        });
+      }
+
+      doneFiles += 1;
+      bytesDone += file.sizeBytes;
+      emitProgress(file.relativePath, file.sizeBytes, file.sizeBytes, true);
     }
 
-    const doneRes = await fetch(`${baseUrl}/api/backup/mark-done`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ itemId: item.id }),
-      signal: AbortSignal.timeout(15000),
+    const succeeded = uploadedFiles + skippedFiles;
+    const errorSummary = formatBatchErrorSummary(
+      totalFiles + scan.scanErrors.length,
+      succeeded,
+      failedFiles
+    );
+    const hasFailures = failedFiles.length > 0;
+
+    this.emitProgressSafe({
+      itemId: item.id,
+      itemName: item.name,
+      mode: 'upload',
+      doneFiles: totalFiles,
+      totalFiles,
+      percent: 100,
+      phase: 'finalizing',
+      currentFile: hasFailures ? errorSummary ?? 'Finished with errors' : 'Done',
+      currentFilePercent: 100,
+      currentFileBytesDone: 0,
+      currentFileTotalBytes: 0,
+      failedFiles: failedFiles.length,
+      skippedFiles,
+      bytesDone,
+      totalBytes,
+      recentFiles,
     });
-    if (doneRes.ok) {
-      const bkpBuf = Buffer.from(await doneRes.arrayBuffer());
-      const updated = BSON.deserialize(bkpBuf) as BackupData;
-      await this.store.saveBackupData(updated);
-      this.onBackupUpdated(updated);
-      return updated;
+
+    let updated: BackupData | null = null;
+    try {
+      const doneRes = await fetch(`${baseUrl}/api/backup/mark-done`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Connection': 'close' },
+        body: JSON.stringify({
+          itemId: item.id,
+          partial: hasFailures,
+          lastError: errorSummary,
+        }),
+        signal: AbortSignal.timeout(15000),
+      });
+      if (doneRes.ok) {
+        const bkpBuf = Buffer.from(await doneRes.arrayBuffer());
+        updated = BSON.deserialize(bkpBuf) as BackupData;
+        await this.store.saveBackupData(updated);
+        this.onBackupUpdated(updated);
+      }
+    } catch {
+      // ignore mark-done transient error; local backup reflects status
     }
-    return null;
+
+    if (hasFailures) {
+      this.uploadCooldownUntil.set(item.id, Date.now() + 30000);
+      return { data: updated, ok: false, error: errorSummary ?? 'Some files failed to upload' };
+    }
+    this.uploadCooldownUntil.delete(item.id);
+    return { data: updated, ok: true };
   }
 
   async forceUploadItem(
@@ -732,20 +2066,25 @@ export class SyncManager {
 
     this.uploading = true;
     try {
-      const updated = await this.uploadSingleItem(item, baseUrl);
+      const res = await this.uploadSingleItem(item, baseUrl);
       this.adminOnline = true;
       this.lastSyncedAt = new Date().toISOString();
-      this.lastError = null;
+      this.lastError = res.ok ? null : res.error ?? null;
       await this.emitStatus();
-      return { data: updated ?? (await this.store.loadBackupData()), ok: true };
+      return {
+        data: res.data ?? (await this.store.loadBackupData()),
+        ok: res.ok,
+        error: res.error,
+      };
     } catch (err) {
-      const message = err instanceof Error ? err.message : 'Upload failed';
+      const message = getErrorMessage(err);
       this.lastError = message;
+      this.uploadCooldownUntil.set(item.id, Date.now() + 30000);
       await this.emitStatus();
       return { data: localBackup, ok: false, error: message };
     } finally {
       this.uploading = false;
-      this.onBackupProgress(null);
+      this.scheduleClearProgress(1200);
     }
   }
 
@@ -756,8 +2095,12 @@ export class SyncManager {
     if (!baseUrl) return;
 
     const localBackup = await this.store.loadBackupData();
+    const now = Date.now();
     const pendingItems = localBackup.items.filter(
-      (item: BackupItem) => !item.backedUp && existsSync(item.sourcePath)
+      (item: BackupItem) =>
+        !item.backedUp &&
+        existsSync(item.sourcePath) &&
+        (this.uploadCooldownUntil.get(item.id) ?? 0) <= now
     );
     if (pendingItems.length === 0) return;
 
@@ -765,16 +2108,20 @@ export class SyncManager {
     try {
       for (const item of pendingItems) {
         try {
-          await this.uploadSingleItem(item, baseUrl);
+          const res = await this.uploadSingleItem(item, baseUrl);
+          if (!res.ok) {
+            this.lastError = res.error ?? 'Failed to upload backup';
+            await this.emitStatus();
+          }
         } catch (err) {
-          this.lastError =
-            err instanceof Error ? err.message : 'Failed to upload backup';
+          this.lastError = getErrorMessage(err);
+          this.uploadCooldownUntil.set(item.id, Date.now() + 30000);
           await this.emitStatus();
         }
       }
     } finally {
       this.uploading = false;
-      this.onBackupProgress(null);
+      this.scheduleClearProgress(1200);
     }
   }
 
@@ -787,64 +2134,222 @@ export class SyncManager {
       return { ok: false, error: 'Admin IP is not configured.' };
     }
     try {
+      this.emitProgressSafe({
+        itemId: item.id,
+        itemName: item.name,
+        mode: 'download',
+        doneFiles: 0,
+        totalFiles: 0,
+        percent: 0,
+        phase: 'scanning',
+        currentFile: 'Listing files on Admin...',
+        failedFiles: 0,
+        skippedFiles: 0,
+        bytesDone: 0,
+        totalBytes: 0,
+      });
+
       const listRes = await fetch(
         `${baseUrl}/api/backup/files?itemId=${encodeURIComponent(item.id)}`,
-        { signal: AbortSignal.timeout(10000) }
+        { signal: AbortSignal.timeout(60000) }
       );
       if (!listRes.ok) {
         const errText = await listRes.text();
         throw new Error(errText || 'Could not list backup files on Admin.');
       }
-      const listJson = (await listRes.json()) as { files?: string[] };
-      const relFiles = Array.isArray(listJson.files) ? listJson.files : [];
-      if (relFiles.length === 0) {
+      const listJson = (await listRes.json()) as {
+        files?: string[];
+        entryPaths?: string[];
+        fileMeta?: { entryPath: string; sizeBytes: number; mtimeMs: number }[];
+        emptyDirs?: string[];
+        totalBytes?: number;
+      };
+      const metaList = Array.isArray(listJson.fileMeta)
+        ? listJson.fileMeta
+        : Array.isArray(listJson.entryPaths)
+        ? listJson.entryPaths.map((ep) => ({ entryPath: ep, sizeBytes: 0, mtimeMs: 0 }))
+        : Array.isArray(listJson.files)
+        ? listJson.files.map((rel) => ({
+            entryPath: normalizePosixSubPath(rel).split('/').slice(1).join('/'),
+            sizeBytes: 0,
+            mtimeMs: 0,
+          }))
+        : [];
+
+      const targetRoot = path.join(saveDir, item.name);
+      if (item.kind === 'folder') {
+        await fs.mkdir(targetRoot, { recursive: true });
+        for (const d of listJson.emptyDirs ?? []) {
+          const dirFull = resolveSafePath(targetRoot, d);
+          if (dirFull) await fs.mkdir(dirFull, { recursive: true }).catch(() => {});
+        }
+      }
+
+      if (metaList.length === 0) {
+        if (item.kind === 'folder') {
+          return { ok: true, savedPath: targetRoot };
+        }
         throw new Error('No files found in this backup on Admin.');
       }
 
-      const totalFiles = relFiles.length;
+      const totalFiles = metaList.length;
+      const totalBytes =
+        typeof listJson.totalBytes === 'number'
+          ? listJson.totalBytes
+          : metaList.reduce((acc, m) => acc + (m.sizeBytes || 0), 0);
       let doneFiles = 0;
+      let downloadedFiles = 0;
+      let skippedFiles = 0;
+      let bytesDone = 0;
+      let lastEmitAt = 0;
+      let recentFiles: BackupFileProgressItem[] = [];
+      const failedFiles: BatchFailure[] = [];
 
-      this.onBackupProgress({
-        itemId: item.id,
-        itemName: item.name,
-        mode: 'download',
-        doneFiles: 0,
-        totalFiles,
-        percent: 0,
-      });
-
-      for (const rel of relFiles) {
-        const fileRes = await fetch(
-          `${baseUrl}/api/backup/file?rel=${encodeURIComponent(rel)}`,
-          { signal: AbortSignal.timeout(120000) }
-        );
-        if (!fileRes.ok) {
-          throw new Error(`Failed downloading ${rel}`);
-        }
-        const buf = Buffer.from(await fileRes.arrayBuffer());
-        const outPath = path.join(saveDir, rel);
-        await fs.mkdir(path.dirname(outPath), { recursive: true });
-        await fs.writeFile(outPath, buf);
-
-        doneFiles += 1;
-        this.onBackupProgress({
+      const emitProgress = (
+        currentFile: string,
+        currentFileBytesDone: number,
+        currentFileTotalBytes: number,
+        force = false
+      ) => {
+        const now = Date.now();
+        if (!force && now - lastEmitAt < 80) return;
+        lastEmitAt = now;
+        const filePct =
+          currentFileTotalBytes > 0
+            ? Math.min(100, Math.round((currentFileBytesDone / currentFileTotalBytes) * 100))
+            : 100;
+        this.emitProgressSafe({
           itemId: item.id,
           itemName: item.name,
           mode: 'download',
           doneFiles,
           totalFiles,
-          percent: Math.round((doneFiles / totalFiles) * 100),
+          percent: Math.min(100, Math.round((doneFiles / totalFiles) * 100)),
+          phase: 'transferring',
+          currentFile,
+          currentFilePercent: filePct,
+          currentFileBytesDone,
+          currentFileTotalBytes,
+          failedFiles: failedFiles.length,
+          skippedFiles,
+          bytesDone,
+          totalBytes,
+          recentFiles,
         });
+      };
+
+      // Strictly ONE file at a time
+      for (const meta of metaList) {
+        await yieldEventLoop();
+        const label = meta.entryPath || item.name;
+        const size = meta.sizeBytes || 0;
+        const outPath =
+          item.kind === 'file'
+            ? targetRoot
+            : resolveSafePath(targetRoot, meta.entryPath);
+        if (!outPath) {
+          failedFiles.push({ name: label, error: 'Invalid output path' });
+          recentFiles = upsertRecentFile(recentFiles, {
+            name: label,
+            status: 'failed',
+            percent: 0,
+            sizeBytes: size,
+            bytesDone: 0,
+            error: 'Invalid output path',
+          });
+          doneFiles += 1;
+          bytesDone += size;
+          emitProgress(label, 0, size, true);
+          continue;
+        }
+        const urlStr = meta.entryPath
+          ? `${baseUrl}/api/backup/file?itemId=${encodeURIComponent(item.id)}&subPath=${encodeURIComponent(meta.entryPath)}`
+          : `${baseUrl}/api/backup/file?rel=${encodeURIComponent(item.name)}`;
+
+        recentFiles = upsertRecentFile(recentFiles, {
+          name: label,
+          status: 'active',
+          percent: size === 0 ? 100 : 0,
+          sizeBytes: size,
+          bytesDone: 0,
+        });
+        emitProgress(label, 0, size, true);
+
+        try {
+          const outcome = await this.streamDownloadFileToPath(
+            urlStr,
+            outPath,
+            meta.sizeBytes || undefined,
+            meta.mtimeMs || undefined,
+            (received, fileTotal) => {
+              const effectiveTotal = fileTotal || size;
+              const pct =
+                effectiveTotal > 0
+                  ? Math.min(100, Math.round((received / effectiveTotal) * 100))
+                  : 100;
+              recentFiles = upsertRecentFile(recentFiles, {
+                name: label,
+                status: 'active',
+                percent: pct,
+                sizeBytes: effectiveTotal,
+                bytesDone: received,
+              });
+              emitProgress(label, received, effectiveTotal, false);
+            }
+          );
+          if (outcome === 'skipped') {
+            skippedFiles += 1;
+            recentFiles = upsertRecentFile(recentFiles, {
+              name: label,
+              status: 'skipped',
+              percent: 100,
+              sizeBytes: size,
+              bytesDone: size,
+            });
+          } else {
+            downloadedFiles += 1;
+            recentFiles = upsertRecentFile(recentFiles, {
+              name: label,
+              status: 'done',
+              percent: 100,
+              sizeBytes: size,
+              bytesDone: size,
+            });
+          }
+        } catch (err) {
+          const msg = getErrorMessage(err);
+          failedFiles.push({ name: label, error: msg });
+          recentFiles = upsertRecentFile(recentFiles, {
+            name: label,
+            status: 'failed',
+            percent: 0,
+            sizeBytes: size,
+            bytesDone: 0,
+            error: msg,
+          });
+        }
+        doneFiles += 1;
+        bytesDone += size;
+        emitProgress(label, size, size, true);
       }
 
-      this.onBackupProgress(null);
-      return { ok: true, savedPath: path.join(saveDir, item.name) };
+      const summary = formatBatchErrorSummary(
+        totalFiles,
+        downloadedFiles + skippedFiles,
+        failedFiles
+      );
+      return {
+        ok: failedFiles.length === 0,
+        savedPath: targetRoot,
+        error: summary ?? undefined,
+      };
     } catch (err) {
-      this.onBackupProgress(null);
       return {
         ok: false,
-        error: err instanceof Error ? err.message : 'Download failed',
+        error: getErrorMessage(err),
       };
+    } finally {
+      this.scheduleClearProgress(1200);
     }
   }
 
@@ -898,118 +2403,290 @@ export class SyncManager {
     const entryName = relPath.split('/').filter(Boolean).pop() ?? item.name;
     try {
       if (kind === 'file') {
-        this.onBackupProgress({
+        let lastEmitAt = 0;
+        this.emitProgressSafe({
           itemId: item.id,
           itemName: entryName,
           mode: 'download',
           doneFiles: 0,
           totalFiles: 1,
           percent: 0,
+          phase: 'transferring',
+          currentFile: entryName,
+          currentFilePercent: 0,
+          currentFileBytesDone: 0,
+          currentFileTotalBytes: 0,
+          failedFiles: 0,
+          skippedFiles: 0,
+          bytesDone: 0,
+          totalBytes: 0,
+          recentFiles: [
+            { name: entryName, status: 'active', percent: 0, sizeBytes: 0, bytesDone: 0 },
+          ],
         });
-        const fileRes = await fetch(
+        await this.streamDownloadFileToPath(
           `${baseUrl}/api/backup/file?itemId=${encodeURIComponent(item.id)}&subPath=${encodeURIComponent(relPath)}`,
-          { signal: AbortSignal.timeout(120000) }
+          saveTarget,
+          undefined,
+          undefined,
+          (received, total) => {
+            const now = Date.now();
+            if (now - lastEmitAt < 80 && (total === 0 || received < total)) return;
+            lastEmitAt = now;
+            const pct = total > 0 ? Math.min(100, Math.round((received / total) * 100)) : 0;
+            this.emitProgressSafe({
+              itemId: item.id,
+              itemName: entryName,
+              mode: 'download',
+              doneFiles: 0,
+              totalFiles: 1,
+              percent: pct,
+              phase: 'transferring',
+              currentFile: entryName,
+              currentFilePercent: pct,
+              currentFileBytesDone: received,
+              currentFileTotalBytes: total,
+              failedFiles: 0,
+              skippedFiles: 0,
+              bytesDone: received,
+              totalBytes: total,
+              recentFiles: [
+                {
+                  name: entryName,
+                  status: 'active',
+                  percent: pct,
+                  sizeBytes: total,
+                  bytesDone: received,
+                },
+              ],
+            });
+          }
         );
-        if (!fileRes.ok) {
-          throw new Error(`Failed downloading ${entryName}`);
-        }
-        await fs.mkdir(path.dirname(saveTarget), { recursive: true });
-        if (fileRes.body) {
-          await pipeline(
-            Readable.fromWeb(fileRes.body as unknown as WebReadableStream),
-            createWriteStream(saveTarget)
-          );
-        } else {
-          const buf = Buffer.from(await fileRes.arrayBuffer());
-          await fs.writeFile(saveTarget, buf);
-        }
-        this.onBackupProgress({
+        this.emitProgressSafe({
           itemId: item.id,
           itemName: entryName,
           mode: 'download',
           doneFiles: 1,
           totalFiles: 1,
           percent: 100,
+          phase: 'transferring',
+          currentFile: entryName,
+          currentFilePercent: 100,
+          currentFileBytesDone: 0,
+          currentFileTotalBytes: 0,
+          failedFiles: 0,
+          skippedFiles: 0,
+          bytesDone: 0,
+          totalBytes: 0,
+          recentFiles: [
+            { name: entryName, status: 'done', percent: 100, sizeBytes: 0, bytesDone: 0 },
+          ],
         });
         return { ok: true, savedPath: saveTarget };
       }
 
-      // Folder download
+      // Folder download (streaming, retry, bounded concurrency, fault tolerance)
+      this.emitProgressSafe({
+        itemId: item.id,
+        itemName: entryName,
+        mode: 'download',
+        doneFiles: 0,
+        totalFiles: 0,
+        percent: 0,
+        phase: 'scanning',
+        currentFile: 'Listing files on Admin...',
+        failedFiles: 0,
+        skippedFiles: 0,
+        bytesDone: 0,
+        totalBytes: 0,
+      });
+
       const listRes = await fetch(
         `${baseUrl}/api/backup/files?itemId=${encodeURIComponent(item.id)}&subPath=${encodeURIComponent(relPath)}`,
-        { signal: AbortSignal.timeout(10000) }
+        { signal: AbortSignal.timeout(60000) }
       );
       if (!listRes.ok) {
         const errText = await listRes.text();
         throw new Error(errText || 'Could not list folder files on Admin.');
       }
-      const listJson = (await listRes.json()) as { entryPaths?: string[]; files?: string[] };
-      const entryPaths = Array.isArray(listJson.entryPaths) ? listJson.entryPaths : [];
-      if (entryPaths.length === 0) {
-        const fallbackDir = path.join(saveTarget, entryName);
-        await fs.mkdir(fallbackDir, { recursive: true });
-        return { ok: true, savedPath: fallbackDir };
-      }
+      const listJson = (await listRes.json()) as {
+        entryPaths?: string[];
+        fileMeta?: { entryPath: string; sizeBytes: number; mtimeMs: number }[];
+        emptyDirs?: string[];
+        totalBytes?: number;
+      };
+      const metaList = Array.isArray(listJson.fileMeta)
+        ? listJson.fileMeta
+        : Array.isArray(listJson.entryPaths)
+        ? listJson.entryPaths.map((ep) => ({ entryPath: ep, sizeBytes: 0, mtimeMs: 0 }))
+        : [];
 
       const relSegs = relPath.split('/').filter(Boolean);
       const prefixLen = Math.max(0, relSegs.length - 1);
-      const totalFiles = entryPaths.length;
+      const outFolderRoot = path.join(saveTarget, entryName);
+      await fs.mkdir(outFolderRoot, { recursive: true });
+      for (const emptyRel of listJson.emptyDirs ?? []) {
+        const outSegs = normalizePosixSubPath(emptyRel).split('/').slice(prefixLen);
+        const dirFull = resolveSafePath(saveTarget, outSegs.join('/'));
+        if (dirFull) await fs.mkdir(dirFull, { recursive: true }).catch(() => {});
+      }
+
+      if (metaList.length === 0) {
+        return { ok: true, savedPath: outFolderRoot };
+      }
+
+      const totalFiles = metaList.length;
+      const totalBytes =
+        typeof listJson.totalBytes === 'number'
+          ? listJson.totalBytes
+          : metaList.reduce((acc, m) => acc + (m.sizeBytes || 0), 0);
       let doneFiles = 0;
+      let downloadedFiles = 0;
+      let skippedFiles = 0;
+      let bytesDone = 0;
+      let lastEmitAt = 0;
+      let recentFiles: BackupFileProgressItem[] = [];
+      const failedFiles: BatchFailure[] = [];
 
-      this.onBackupProgress({
-        itemId: item.id,
-        itemName: entryName,
-        mode: 'download',
-        doneFiles: 0,
-        totalFiles,
-        percent: 0,
-      });
-
-      for (const entryRel of entryPaths) {
-        const fileRes = await fetch(
-          `${baseUrl}/api/backup/file?itemId=${encodeURIComponent(item.id)}&subPath=${encodeURIComponent(entryRel)}`,
-          { signal: AbortSignal.timeout(120000) }
-        );
-        if (!fileRes.ok) {
-          throw new Error(`Failed downloading ${entryRel}`);
-        }
-        const outSegs = normalizePosixSubPath(entryRel).split('/').slice(prefixLen);
-        const outPath = resolveSafePath(saveTarget, outSegs.join('/'));
-        if (!outPath) {
-          throw new Error(`Invalid output path for ${entryRel}`);
-        }
-        await fs.mkdir(path.dirname(outPath), { recursive: true });
-        if (fileRes.body) {
-          await pipeline(
-            Readable.fromWeb(fileRes.body as unknown as WebReadableStream),
-            createWriteStream(outPath)
-          );
-        } else {
-          const buf = Buffer.from(await fileRes.arrayBuffer());
-          await fs.writeFile(outPath, buf);
-        }
-
-        doneFiles += 1;
-        this.onBackupProgress({
+      const emitProgress = (
+        currentFile: string,
+        currentFileBytesDone: number,
+        currentFileTotalBytes: number,
+        force = false
+      ) => {
+        const now = Date.now();
+        if (!force && now - lastEmitAt < 80) return;
+        lastEmitAt = now;
+        const filePct =
+          currentFileTotalBytes > 0
+            ? Math.min(100, Math.round((currentFileBytesDone / currentFileTotalBytes) * 100))
+            : 100;
+        this.emitProgressSafe({
           itemId: item.id,
           itemName: entryName,
           mode: 'download',
           doneFiles,
           totalFiles,
-          percent: Math.round((doneFiles / totalFiles) * 100),
+          percent: Math.min(100, Math.round((doneFiles / totalFiles) * 100)),
+          phase: 'transferring',
+          currentFile,
+          currentFilePercent: filePct,
+          currentFileBytesDone,
+          currentFileTotalBytes,
+          failedFiles: failedFiles.length,
+          skippedFiles,
+          bytesDone,
+          totalBytes,
+          recentFiles,
         });
+      };
+
+      // Strictly ONE file at a time
+      for (const meta of metaList) {
+        await yieldEventLoop();
+        const size = meta.sizeBytes || 0;
+        const outSegs = normalizePosixSubPath(meta.entryPath).split('/').slice(prefixLen);
+        const outPath = resolveSafePath(saveTarget, outSegs.join('/'));
+        if (!outPath) {
+          failedFiles.push({ name: meta.entryPath, error: 'Invalid output path' });
+          recentFiles = upsertRecentFile(recentFiles, {
+            name: meta.entryPath,
+            status: 'failed',
+            percent: 0,
+            sizeBytes: size,
+            bytesDone: 0,
+            error: 'Invalid output path',
+          });
+          doneFiles += 1;
+          bytesDone += size;
+          emitProgress(meta.entryPath, 0, size, true);
+          continue;
+        }
+
+        recentFiles = upsertRecentFile(recentFiles, {
+          name: meta.entryPath,
+          status: 'active',
+          percent: size === 0 ? 100 : 0,
+          sizeBytes: size,
+          bytesDone: 0,
+        });
+        emitProgress(meta.entryPath, 0, size, true);
+
+        try {
+          const outcome = await this.streamDownloadFileToPath(
+            `${baseUrl}/api/backup/file?itemId=${encodeURIComponent(item.id)}&subPath=${encodeURIComponent(meta.entryPath)}`,
+            outPath,
+            meta.sizeBytes || undefined,
+            meta.mtimeMs || undefined,
+            (received, fileTotal) => {
+              const effectiveTotal = fileTotal || size;
+              const pct =
+                effectiveTotal > 0
+                  ? Math.min(100, Math.round((received / effectiveTotal) * 100))
+                  : 100;
+              recentFiles = upsertRecentFile(recentFiles, {
+                name: meta.entryPath,
+                status: 'active',
+                percent: pct,
+                sizeBytes: effectiveTotal,
+                bytesDone: received,
+              });
+              emitProgress(meta.entryPath, received, effectiveTotal, false);
+            }
+          );
+          if (outcome === 'skipped') {
+            skippedFiles += 1;
+            recentFiles = upsertRecentFile(recentFiles, {
+              name: meta.entryPath,
+              status: 'skipped',
+              percent: 100,
+              sizeBytes: size,
+              bytesDone: size,
+            });
+          } else {
+            downloadedFiles += 1;
+            recentFiles = upsertRecentFile(recentFiles, {
+              name: meta.entryPath,
+              status: 'done',
+              percent: 100,
+              sizeBytes: size,
+              bytesDone: size,
+            });
+          }
+        } catch (err) {
+          const msg = getErrorMessage(err);
+          failedFiles.push({ name: meta.entryPath, error: msg });
+          recentFiles = upsertRecentFile(recentFiles, {
+            name: meta.entryPath,
+            status: 'failed',
+            percent: 0,
+            sizeBytes: size,
+            bytesDone: 0,
+            error: msg,
+          });
+        }
+        doneFiles += 1;
+        bytesDone += size;
+        emitProgress(meta.entryPath, size, size, true);
       }
 
-      return { ok: true, savedPath: path.join(saveTarget, entryName) };
+      const summary = formatBatchErrorSummary(
+        totalFiles,
+        downloadedFiles + skippedFiles,
+        failedFiles
+      );
+      return {
+        ok: failedFiles.length === 0,
+        savedPath: outFolderRoot,
+        error: summary ?? undefined,
+      };
     } catch (err) {
       return {
         ok: false,
-        error: err instanceof Error ? err.message : 'Download failed',
+        error: getErrorMessage(err),
       };
     } finally {
-      setTimeout(() => {
-        this.onBackupProgress(null);
-      }, 400);
+      this.scheduleClearProgress(1200);
     }
   }
 
@@ -1108,23 +2785,25 @@ export class SyncManager {
         });
         if (!pingRes.ok) throw new Error('Admin server unreachable');
 
-        // Also pull latest backup.bson so Employee sees Admin's green ticks automatically
-        try {
-          const bkpRes = await fetch(`${baseUrl}/api/bson/backup`, {
-            signal: AbortSignal.timeout(4000),
-          });
-          if (bkpRes.ok) {
-            const bkpBuf = Buffer.from(await bkpRes.arrayBuffer());
-            const bkpDoc = BSON.deserialize(bkpBuf) as Partial<BackupData>;
-            const backupData: BackupData = {
-              destinationPath: typeof bkpDoc.destinationPath === 'string' ? bkpDoc.destinationPath : '',
-              items: Array.isArray(bkpDoc.items) ? bkpDoc.items : [],
-            };
-            await this.store.saveBackupData(backupData);
-            this.onBackupUpdated(backupData);
+        // Also pull latest backup.bson when idle so Employee sees Admin's green ticks automatically
+        if (!this.uploading) {
+          try {
+            const bkpRes = await fetch(`${baseUrl}/api/bson/backup`, {
+              signal: AbortSignal.timeout(4000),
+            });
+            if (bkpRes.ok) {
+              const bkpBuf = Buffer.from(await bkpRes.arrayBuffer());
+              const bkpDoc = BSON.deserialize(bkpBuf) as Partial<BackupData>;
+              const backupData: BackupData = {
+                destinationPath: typeof bkpDoc.destinationPath === 'string' ? bkpDoc.destinationPath : '',
+                items: Array.isArray(bkpDoc.items) ? bkpDoc.items : [],
+              };
+              await this.store.saveBackupData(backupData);
+              this.onBackupUpdated(backupData);
+            }
+          } catch {
+            // ignore backup pull failure on transient timeout
           }
-        } catch {
-          // ignore backup pull failure on transient timeout
         }
 
         this.adminOnline = true;

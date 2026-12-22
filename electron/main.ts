@@ -5,20 +5,26 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import * as XLSX from 'xlsx';
 import { BsonStore } from './bsonStore';
+import type {
+  AppSettings,
+  BackupItem,
+  BackupProgress,
+  ExcelImportRow,
+  OfficeFile,
+  OfficeLocation,
+  PdfExportOptions,
+  PdfLabelsOptions,
+  SyncConfig,
+} from '../src/types';
+import { buildPdfDirectoryPlan } from '../src/utils/pdfTreeHelper';
+import { generateDirectoryPdf, generateLabelsPdf } from './pdfGenerator';
 import {
+  copyBackupPathWithProgress,
   listBackupDirectoryEntries,
   normalizePosixSubPath,
   resolveSafePath,
   SyncManager,
 } from './syncManager';
-import type {
-  AppSettings,
-  BackupItem,
-  ExcelImportRow,
-  OfficeFile,
-  OfficeLocation,
-  SyncConfig,
-} from '../src/types';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 
@@ -36,6 +42,25 @@ let store: BsonStore | null = null
 let syncManager: SyncManager | null = null
 let appSettings: AppSettings = { autoStartOnBoot: false, runInBackground: true }
 let isQuitting = false
+let progressClearTimer: ReturnType<typeof setTimeout> | null = null
+
+function emitBackupProgress(progress: BackupProgress | null) {
+  if (progressClearTimer) {
+    clearTimeout(progressClearTimer)
+    progressClearTimer = null
+  }
+  win?.webContents.send('filemap:backup-progress', progress)
+}
+
+function scheduleClearBackupProgress(delayMs = 1200) {
+  if (progressClearTimer) {
+    clearTimeout(progressClearTimer)
+  }
+  progressClearTimer = setTimeout(() => {
+    progressClearTimer = null
+    win?.webContents.send('filemap:backup-progress', null)
+  }, delayMs)
+}
 
 function getStore(): BsonStore {
   if (!store) {
@@ -54,7 +79,7 @@ function getSyncManager(): SyncManager {
         win?.webContents.send('filemap:backup-updated', backup)
       },
       onBackupProgress: (progress) => {
-        win?.webContents.send('filemap:backup-progress', progress)
+        emitBackupProgress(progress)
       },
       onStatusChanged: (status) => {
         win?.webContents.send('filemap:sync-status-changed', status)
@@ -179,9 +204,18 @@ function registerIpcHandlers() {
         backupTargetPath: null,
         lastError: null,
       }))
-    const added = canAutoBackup
-      ? await Promise.all(rawAdded.map((item) => performSingleBackup(item, current.destinationPath)))
-      : rawAdded
+    const added: BackupItem[] = []
+    if (canAutoBackup) {
+      try {
+        for (const item of rawAdded) {
+          added.push(await performSingleBackup(item, current.destinationPath))
+        }
+      } finally {
+        scheduleClearBackupProgress(1200)
+      }
+    } else {
+      added.push(...rawAdded)
+    }
     const next = { ...current, items: [...current.items, ...added] }
     await getStore().saveBackupData(next)
     if (added.length > 0) {
@@ -224,9 +258,18 @@ function registerIpcHandlers() {
         backupTargetPath: null,
         lastError: null,
       }))
-    const added = canAutoBackup
-      ? await Promise.all(rawAdded.map((item) => performSingleBackup(item, current.destinationPath)))
-      : rawAdded
+    const added: BackupItem[] = []
+    if (canAutoBackup) {
+      try {
+        for (const item of rawAdded) {
+          added.push(await performSingleBackup(item, current.destinationPath))
+        }
+      } finally {
+        scheduleClearBackupProgress(1200)
+      }
+    } else {
+      added.push(...rawAdded)
+    }
     const next = { ...current, items: [...current.items, ...added] }
     await getStore().saveBackupData(next)
     if (added.length > 0) {
@@ -282,13 +325,21 @@ function registerIpcHandlers() {
     }
     try {
       await fs.mkdir(destinationPath, { recursive: true })
-      await fs.cp(item.sourcePath, targetPath, { recursive: true, force: true })
+      const res = await copyBackupPathWithProgress({
+        srcPath: item.sourcePath,
+        destPath: targetPath,
+        itemId: item.id,
+        itemName: item.name,
+        mode: 'backup',
+        onProgress: (p) => emitBackupProgress(p),
+      })
+      const copiedAny = res.copiedFiles > 0 || res.skippedFiles > 0 || res.totalFiles === 0
       return {
         ...item,
-        backedUp: true,
-        lastBackedUpAt: new Date().toISOString(),
-        backupTargetPath: targetPath,
-        lastError: null,
+        backedUp: res.ok,
+        lastBackedUpAt: copiedAny ? new Date().toISOString() : item.lastBackedUpAt,
+        backupTargetPath: copiedAny ? targetPath : item.backupTargetPath,
+        lastError: res.errorSummary,
       }
     } catch (err) {
       return {
@@ -307,13 +358,19 @@ function registerIpcHandlers() {
 
     const current = await getStore().loadBackupData()
     let updatedItem: BackupItem | undefined
-    const items = await Promise.all(
-      current.items.map(async (item) => {
-        if (item.id !== id) return item
+    const items: BackupItem[] = []
+    try {
+      for (const item of current.items) {
+        if (item.id !== id) {
+          items.push(item)
+          continue
+        }
         updatedItem = await performSingleBackup(item, current.destinationPath)
-        return updatedItem
-      })
-    )
+        items.push(updatedItem)
+      }
+    } finally {
+      scheduleClearBackupProgress(1200)
+    }
     const next = { ...current, items }
     await getStore().saveBackupData(next)
     await getSyncManager().enqueueOperation({
@@ -334,11 +391,15 @@ function registerIpcHandlers() {
     let successCount = 0
     let failCount = 0
     const items: BackupItem[] = []
-    for (const item of current.items) {
-      const updated = await performSingleBackup(item, current.destinationPath)
-      if (updated.backedUp) successCount += 1
-      else failCount += 1
-      items.push(updated)
+    try {
+      for (const item of current.items) {
+        const updated = await performSingleBackup(item, current.destinationPath)
+        if (updated.backedUp) successCount += 1
+        else failCount += 1
+        items.push(updated)
+      }
+    } finally {
+      scheduleClearBackupProgress(1200)
     }
     const next = { ...current, items }
     await getStore().saveBackupData(next)
@@ -390,34 +451,27 @@ function registerIpcHandlers() {
     }
 
     try {
-      win?.webContents.send('filemap:backup-progress', {
-        itemId: item.id,
-        itemName: item.name,
-        mode: 'download',
-        doneFiles: 0,
-        totalFiles: 1,
-        percent: 25,
-      })
       const targetPath = path.join(saveDir, item.name)
-      await fs.cp(srcPath, targetPath, { recursive: true, force: true })
-      win?.webContents.send('filemap:backup-progress', {
+      const res = await copyBackupPathWithProgress({
+        srcPath,
+        destPath: targetPath,
         itemId: item.id,
         itemName: item.name,
         mode: 'download',
-        doneFiles: 1,
-        totalFiles: 1,
-        percent: 100,
+        onProgress: (p) => emitBackupProgress(p),
       })
-      return { ok: true, savedPath: targetPath }
+      return {
+        ok: res.ok,
+        savedPath: targetPath,
+        error: res.errorSummary ?? undefined,
+      }
     } catch (err) {
       return {
         ok: false,
         error: err instanceof Error ? err.message : 'Download failed',
       }
     } finally {
-      setTimeout(() => {
-        win?.webContents.send('filemap:backup-progress', null)
-      }, 400)
+      scheduleClearBackupProgress(1200)
     }
   })
 
@@ -532,40 +586,27 @@ function registerIpcHandlers() {
       }
 
       try {
-        win?.webContents.send('filemap:backup-progress', {
+        const destPath = kind === 'file' ? saveTarget : path.join(saveTarget, entryName)
+        const res = await copyBackupPathWithProgress({
+          srcPath,
+          destPath,
           itemId: item.id,
           itemName: entryName,
           mode: 'download',
-          doneFiles: 0,
-          totalFiles: 1,
-          percent: 25,
+          onProgress: (p) => emitBackupProgress(p),
         })
-        let savedPath = saveTarget
-        if (kind === 'file') {
-          await fs.mkdir(path.dirname(saveTarget), { recursive: true })
-          await fs.copyFile(srcPath, saveTarget)
-        } else {
-          savedPath = path.join(saveTarget, entryName)
-          await fs.cp(srcPath, savedPath, { recursive: true, force: true })
+        return {
+          ok: res.ok,
+          savedPath: destPath,
+          error: res.errorSummary ?? undefined,
         }
-        win?.webContents.send('filemap:backup-progress', {
-          itemId: item.id,
-          itemName: entryName,
-          mode: 'download',
-          doneFiles: 1,
-          totalFiles: 1,
-          percent: 100,
-        })
-        return { ok: true, savedPath }
       } catch (err) {
         return {
           ok: false,
           error: err instanceof Error ? err.message : 'Download failed',
         }
       } finally {
-        setTimeout(() => {
-          win?.webContents.send('filemap:backup-progress', null)
-        }, 400)
+        scheduleClearBackupProgress(1200)
       }
     }
   )
@@ -654,6 +695,72 @@ function registerIpcHandlers() {
     await fs.writeFile(result.filePath, buffer)
 
     return { canceled: false, filePath: result.filePath }
+  })
+
+  ipcMain.handle('filemap:export-pdf', async (_event, options: PdfExportOptions) => {
+    try {
+      const data = await getStore().load()
+      const plan = buildPdfDirectoryPlan(data.locations, data.files, options)
+      const targetWin = win ?? BrowserWindow.getFocusedWindow()
+      const dialogOptions: Electron.SaveDialogOptions = {
+        title: 'Save File Directory as PDF',
+        defaultPath: plan.suggestedFileName,
+        filters: [{ name: 'PDF Document', extensions: ['pdf'] }],
+      }
+      const result = targetWin
+        ? await dialog.showSaveDialog(targetWin, dialogOptions)
+        : await dialog.showSaveDialog(dialogOptions)
+      if (result.canceled || !result.filePath) {
+        return { ok: false, canceled: true }
+      }
+      const { fileCount } = await generateDirectoryPdf(
+        data.locations,
+        data.files,
+        options,
+        result.filePath
+      )
+      return { ok: true, filePath: result.filePath, fileCount }
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to generate PDF',
+      }
+    }
+  })
+
+  ipcMain.handle('filemap:export-labels-pdf', async (_event, options: PdfLabelsOptions) => {
+    try {
+      if (!options.labels || options.labels.length === 0) {
+        return { ok: false, error: 'Please add at least one label to print.' }
+      }
+      const dateTag = new Date().toISOString().slice(0, 10)
+      const defaultName = options.suggestedFileName || `filemap-labels-${dateTag}.pdf`
+      const targetWin = win ?? BrowserWindow.getFocusedWindow()
+      const dialogOptions: Electron.SaveDialogOptions = {
+        title: 'Save Cupboard / Drawer Labels as PDF',
+        defaultPath: defaultName,
+        filters: [{ name: 'PDF Document', extensions: ['pdf'] }],
+      }
+      const result = targetWin
+        ? await dialog.showSaveDialog(targetWin, dialogOptions)
+        : await dialog.showSaveDialog(dialogOptions)
+      if (result.canceled || !result.filePath) {
+        return { ok: false, canceled: true }
+      }
+      const { labelCount } = await generateLabelsPdf(options, result.filePath)
+      return { ok: true, filePath: result.filePath, fileCount: labelCount }
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'Failed to generate labels PDF',
+      }
+    }
+  })
+
+  ipcMain.handle('filemap:open-pdf', async (_event, filePath: string) => {
+    if (filePath && existsSync(filePath)) {
+      await shell.openPath(filePath)
+    }
   })
 
   ipcMain.handle('filemap:import-excel', async () => {
@@ -923,12 +1030,33 @@ app.on('activate', () => {
   }
 })
 
-app.whenReady().then(async () => {
-  registerIpcHandlers()
-  appSettings = await getStore().loadAppSettings()
-  applyAutoStart(appSettings.autoStartOnBoot)
-  await getSyncManager().init()
-  createTray()
-  const startHidden = process.argv.includes('--hidden') && appSettings.runInBackground
-  createWindow(startHidden)
-})
+const gotTheLock = app.requestSingleInstanceLock()
+
+if (!gotTheLock) {
+  app.quit()
+} else {
+  app.on('second-instance', () => {
+    if (!win) {
+      createWindow(false)
+      return
+    }
+    if (win.isMinimized()) {
+      win.restore()
+    }
+    if (!win.isMaximized()) {
+      win.maximize()
+    }
+    win.show()
+    win.focus()
+  })
+
+  app.whenReady().then(async () => {
+    registerIpcHandlers()
+    appSettings = await getStore().loadAppSettings()
+    applyAutoStart(appSettings.autoStartOnBoot)
+    await getSyncManager().init()
+    createTray()
+    const startHidden = process.argv.includes('--hidden') && appSettings.runInBackground
+    createWindow(startHidden)
+  })
+}

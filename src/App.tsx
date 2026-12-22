@@ -7,6 +7,7 @@ import {
   Database,
   Download,
   Edit2,
+  FileDown,
   FileSpreadsheet,
   FileText,
   FolderOpen,
@@ -72,6 +73,7 @@ import { ExcelImportModal } from './components/ExcelImportModal';
 import { OfficeBlueprint } from './components/OfficeBlueprint';
 import { SyncModal } from './components/SyncModal';
 import { BulkPlaceModal } from './components/BulkPlaceModal';
+import { PdfExportModal } from './components/PdfExportModal';
 import { PaginationBar } from './components/PaginationBar';
 import { BackupPage } from './components/BackupPage';
 import { Button } from '@/components/ui/button';
@@ -243,6 +245,10 @@ export function App() {
   }>({ open: false });
 
   const [checkoutFile, setCheckoutFile] = useState<OfficeFile | null>(null);
+  const [pdfModal, setPdfModal] = useState<{
+    open: boolean;
+    initialLocationId?: string | null;
+  }>({ open: false });
 
   const showToast = useCallback((msg: string) => {
     setToast(msg);
@@ -1396,6 +1402,19 @@ export function App() {
 
           <button
             type="button"
+            onClick={() => setPdfModal({ open: true, initialLocationId: null })}
+            title="Export PDF Directory"
+            className={cn(
+              'flex items-center rounded-lg text-sm font-medium text-rose-700 transition-colors hover:bg-rose-50 cursor-pointer',
+              sidebarOpen ? 'w-full gap-2.5 px-3 py-2' : 'h-10 w-10 justify-center'
+            )}
+          >
+            <FileDown size={17} />
+            {sidebarOpen && <span>Export PDF</span>}
+          </button>
+
+          <button
+            type="button"
             onClick={handleUploadExcel}
             title="Upload Excel"
             className={cn(
@@ -2012,6 +2031,19 @@ export function App() {
                   </div>
                 )}
 
+                {activeTab === 'files' && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    onClick={() => setPdfModal({ open: true, initialLocationId: null })}
+                    title="Export room & cupboard file directory as PDF"
+                  >
+                    <FileDown size={14} className="text-primary" />
+                    Export PDF
+                  </Button>
+                )}
+
                 <div className="inline-flex gap-1 rounded-lg bg-slate-200/80 p-1">
                   <button
                     type="button"
@@ -2195,6 +2227,20 @@ export function App() {
                         size="sm"
                         variant="outline"
                         onClick={() =>
+                          setPdfModal({
+                            open: true,
+                            initialLocationId: selectedLocation.id,
+                          })
+                        }
+                        title={`Download PDF for ${selectedLocation.name}`}
+                      >
+                        <FileDown size={14} className="text-primary" />
+                        PDF
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        onClick={() =>
                           setLocationModal({
                             open: true,
                             defaultParentId: selectedLocation.id,
@@ -2338,6 +2384,16 @@ export function App() {
           locations={data.locations}
           onConfirm={handleBulkPlaceConfirm}
           onClose={() => setBulkPlaceOpen(false)}
+        />
+      )}
+
+      {pdfModal.open && (
+        <PdfExportModal
+          locations={data.locations}
+          files={data.files}
+          initialLocationId={pdfModal.initialLocationId}
+          onNotify={showToast}
+          onClose={() => setPdfModal({ open: false })}
         />
       )}
 

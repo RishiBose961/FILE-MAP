@@ -55,6 +55,84 @@ function formatDateTime(iso: string | null): string {
   });
 }
 
+function CircleProgress({
+  percent,
+  size = 44,
+  strokeWidth = 4,
+  tone = 'primary',
+  indeterminate = false,
+  showLabel = true,
+  children,
+}: {
+  percent: number;
+  size?: number;
+  strokeWidth?: number;
+  tone?: 'primary' | 'success' | 'warning' | 'danger' | 'muted';
+  indeterminate?: boolean;
+  showLabel?: boolean;
+  children?: React.ReactNode;
+}) {
+  const clamped = Math.min(100, Math.max(0, Math.round(percent)));
+  const radius = (size - strokeWidth) / 2;
+  const circumference = 2 * Math.PI * radius;
+  const dashOffset = indeterminate
+    ? circumference * 0.72
+    : circumference - (clamped / 100) * circumference;
+
+  const strokeClass =
+    tone === 'success'
+      ? 'stroke-emerald-600'
+      : tone === 'warning'
+      ? 'stroke-amber-500'
+      : tone === 'danger'
+      ? 'stroke-destructive'
+      : tone === 'muted'
+      ? 'stroke-slate-400'
+      : 'stroke-primary';
+
+  return (
+    <div
+      className="relative inline-flex shrink-0 items-center justify-center"
+      style={{ width: size, height: size }}
+    >
+      <svg
+        width={size}
+        height={size}
+        viewBox={`0 0 ${size} ${size}`}
+        className={cn('-rotate-90', indeterminate && 'animate-spin')}
+      >
+        <circle
+          cx={size / 2}
+          cy={size / 2}
+          r={radius}
+          fill="none"
+          strokeWidth={strokeWidth}
+          className="stroke-slate-200"
+        />
+        <circle
+          cx={size / 2}
+          cy={size / 2}
+          r={radius}
+          fill="none"
+          strokeWidth={strokeWidth}
+          strokeLinecap="round"
+          strokeDasharray={circumference}
+          strokeDashoffset={dashOffset}
+          className={cn('transition-[stroke-dashoffset] duration-150 ease-out', strokeClass)}
+        />
+      </svg>
+      <span
+        className={cn(
+          'pointer-events-none absolute inset-0 flex items-center justify-center font-bold leading-none text-foreground',
+          size >= 52 ? 'text-[11px]' : size >= 34 ? 'text-[9px]' : 'text-[8px]'
+        )}
+      >
+        {children ?? (showLabel && !indeterminate ? `${clamped}%` : null)}
+      </span>
+    </div>
+  );
+}
+
 export function BackupPage({ role, onNotify }: BackupPageProps) {
   const isEmployee = role === 'employee';
   const [backup, setBackup] = useState<BackupData>({
@@ -143,7 +221,8 @@ export function BackupPage({ role, onNotify }: BackupPageProps) {
   const handleOpenFolder = useCallback(
     (item: BackupItem, targetSubPath = '') => {
       if (item.kind !== 'folder') return;
-      if (isEmployee && !item.backedUp) {
+      const hasRemoteCopy = item.backedUp || Boolean(item.backupTargetPath) || Boolean(item.lastBackedUpAt);
+      if (isEmployee && !hasRemoteCopy) {
         onNotify('This folder has not finished uploading to Admin yet');
         return;
       }
@@ -239,13 +318,23 @@ export function BackupPage({ role, onNotify }: BackupPageProps) {
   };
 
   const handleAddFiles = async () => {
-    const next = await window.fileMapApi.addBackupFiles();
-    setBackup(next);
+    setBusyId('all');
+    try {
+      const next = await window.fileMapApi.addBackupFiles();
+      setBackup(next);
+    } finally {
+      setBusyId(null);
+    }
   };
 
   const handleAddFolders = async () => {
-    const next = await window.fileMapApi.addBackupFolders();
-    setBackup(next);
+    setBusyId('all');
+    try {
+      const next = await window.fileMapApi.addBackupFolders();
+      setBackup(next);
+    } finally {
+      setBusyId(null);
+    }
   };
 
   const handleRemove = async (id: string) => {
@@ -398,28 +487,174 @@ export function BackupPage({ role, onNotify }: BackupPageProps) {
         </div>
       </div>
 
-      {/* Live Upload / Download / Backup Progress Bar */}
+      {/* Live Sequential Upload / Download / Backup Progress with Per-File Circles */}
       {progress && (
-        <Card className="mb-4 border-primary/40 bg-accent/40 p-4">
-          <div className="mb-2 flex items-center justify-between text-xs font-semibold">
-            <span className="text-foreground">
-              {progress.mode === 'upload'
-                ? 'Uploading to Admin:'
-                : progress.mode === 'download'
-                ? 'Downloading:'
-                : 'Backing up:'}{' '}
-              <span className="text-primary">{progress.itemName}</span>
-            </span>
-            <span className="text-muted-foreground">
-              {progress.doneFiles} / {progress.totalFiles} files ({progress.percent}%)
-            </span>
-          </div>
-          <div className="h-2.5 w-full overflow-hidden rounded-full bg-slate-200">
-            <div
-              className="h-full rounded-full bg-primary transition-all duration-200"
-              style={{ width: `${Math.min(100, Math.max(0, progress.percent))}%` }}
+        <Card className="sticky top-0 z-20 mb-4 border-primary/40 bg-white/95 p-4 shadow-md backdrop-blur-xs">
+          <div className="flex flex-wrap items-center gap-4">
+            {/* Overall Folder Circular Progress */}
+            <CircleProgress
+              percent={progress.percent}
+              size={58}
+              strokeWidth={5}
+              indeterminate={progress.phase === 'scanning' || progress.phase === 'checking'}
+              tone={
+                (progress.failedFiles ?? 0) > 0
+                  ? 'warning'
+                  : progress.phase === 'finalizing' || progress.percent >= 100
+                  ? 'success'
+                  : 'primary'
+              }
             />
+
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-2 text-xs font-bold text-foreground">
+                  <span className="shrink-0">
+                    {progress.phase === 'scanning'
+                      ? 'Scanning Folder:'
+                      : progress.phase === 'checking'
+                      ? 'Checking Existing Files:'
+                      : progress.phase === 'finalizing'
+                      ? 'Finishing:'
+                      : progress.mode === 'upload'
+                      ? 'Uploading (1 file at a time):'
+                      : progress.mode === 'download'
+                      ? 'Downloading (1 file at a time):'
+                      : 'Backing up (1 file at a time):'}
+                  </span>
+                  <span className="truncate text-primary">{progress.itemName}</span>
+                </div>
+
+                <span className="shrink-0 text-xs font-semibold text-muted-foreground">
+                  {progress.phase === 'scanning'
+                    ? progress.totalFiles > 0
+                      ? `${progress.totalFiles.toLocaleString()} files found...`
+                      : 'Preparing...'
+                    : `${progress.doneFiles.toLocaleString()} / ${progress.totalFiles.toLocaleString()} files`}
+                </span>
+              </div>
+
+              {/* Active File Row with its Own Live Progress Circle */}
+              <div className="mt-2 flex items-center gap-2.5 rounded-lg border border-border bg-slate-50/90 px-3 py-1.5">
+                <CircleProgress
+                  percent={
+                    progress.phase === 'scanning' || progress.phase === 'checking'
+                      ? 0
+                      : progress.currentFilePercent ?? progress.percent
+                  }
+                  size={30}
+                  strokeWidth={3}
+                  indeterminate={progress.phase === 'scanning' || progress.phase === 'checking'}
+                  tone={progress.phase === 'finalizing' ? 'success' : 'primary'}
+                />
+                <div className="min-w-0 flex-1">
+                  <div
+                    className="truncate text-xs font-medium text-foreground"
+                    title={progress.currentFile ?? ''}
+                  >
+                    {progress.currentFile || 'Preparing...'}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-muted-foreground">
+                    {(progress.currentFileTotalBytes ?? 0) > 0 && (
+                      <span>
+                        {formatBytes(progress.currentFileBytesDone ?? 0)} /{' '}
+                        {formatBytes(progress.currentFileTotalBytes ?? 0)}
+                      </span>
+                    )}
+                    {(progress.totalBytes ?? 0) > 0 && (
+                      <span>
+                        Total: {formatBytes(progress.bytesDone ?? 0)} /{' '}
+                        {formatBytes(progress.totalBytes ?? 0)}
+                      </span>
+                    )}
+                    {(progress.skippedFiles ?? 0) > 0 && (
+                      <span className="text-slate-600">
+                        {progress.skippedFiles?.toLocaleString()} unchanged
+                      </span>
+                    )}
+                    {(progress.failedFiles ?? 0) > 0 && (
+                      <span className="font-semibold text-destructive">
+                        {progress.failedFiles?.toLocaleString()} failed
+                      </span>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </div>
           </div>
+
+          {/* Individual File Progress Circles (capped recent list so UI never freezes) */}
+          {progress.recentFiles && progress.recentFiles.length > 0 && (
+            <div className="mt-3 border-t border-border pt-2.5">
+              <div className="mb-1.5 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
+                Each File Progress (recent {progress.recentFiles.length})
+              </div>
+              <div className="grid max-h-48 grid-cols-1 gap-1.5 overflow-y-auto pr-1 sm:grid-cols-2 lg:grid-cols-3">
+                {progress.recentFiles.map((file) => {
+                  const isActive = file.status === 'active';
+                  const isDone = file.status === 'done';
+                  const isSkipped = file.status === 'skipped';
+                  const isFailed = file.status === 'failed';
+                  return (
+                    <div
+                      key={file.name}
+                      className={cn(
+                        'flex items-center gap-2 rounded-lg border px-2.5 py-1.5 text-xs',
+                        isActive
+                          ? 'border-primary/40 bg-primary/5'
+                          : isFailed
+                          ? 'border-destructive/30 bg-red-50/60'
+                          : isDone
+                          ? 'border-emerald-200/70 bg-emerald-50/35'
+                          : 'border-slate-200 bg-slate-50/70'
+                      )}
+                      title={file.error ? `${file.name} — ${file.error}` : file.name}
+                    >
+                      <CircleProgress
+                        percent={file.percent}
+                        size={28}
+                        strokeWidth={3}
+                        tone={
+                          isFailed
+                            ? 'danger'
+                            : isDone
+                            ? 'success'
+                            : isSkipped
+                            ? 'muted'
+                            : 'primary'
+                        }
+                        showLabel={isActive}
+                      >
+                        {isDone ? (
+                          <CheckCircle2 size={14} className="text-emerald-600" />
+                        ) : isSkipped ? (
+                          <CheckCircle2 size={14} className="text-slate-400" />
+                        ) : isFailed ? (
+                          <AlertCircle size={14} className="text-destructive" />
+                        ) : undefined}
+                      </CircleProgress>
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate font-medium text-foreground">
+                          {file.name.split('/').pop() ?? file.name}
+                        </div>
+                        <div className="truncate text-[10px] text-muted-foreground">
+                          {isFailed
+                            ? file.error || 'Failed'
+                            : isSkipped
+                            ? 'Already backed up'
+                            : isDone
+                            ? `Done • ${formatBytes(file.sizeBytes)}`
+                            : file.sizeBytes > 0
+                            ? `${formatBytes(file.bytesDone)} / ${formatBytes(file.sizeBytes)}`
+                            : 'Sending...'}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
         </Card>
       )}
 
@@ -799,11 +1034,17 @@ export function BackupPage({ role, onNotify }: BackupPageProps) {
                   {backup.items.map((item) => {
                     const isFolder = item.kind === 'folder';
                     const isBusy = busyId === item.id || busyId === 'all';
-                    const canBrowse = isFolder && (!isEmployee || item.backedUp);
+                    const isActiveProgress = progress?.itemId === item.id;
+                    const hasRemoteCopy =
+                      item.backedUp || Boolean(item.backupTargetPath) || Boolean(item.lastBackedUpAt);
+                    const canBrowse = isFolder && (!isEmployee || hasRemoteCopy);
                     return (
                       <TableRow
                         key={item.id}
-                        className={cn(item.backedUp && 'bg-emerald-50/25')}
+                        className={cn(
+                          item.backedUp && 'bg-emerald-50/25',
+                          isActiveProgress && 'bg-primary/5'
+                        )}
                       >
                         <TableCell>
                           {canBrowse ? (
@@ -813,38 +1054,64 @@ export function BackupPage({ role, onNotify }: BackupPageProps) {
                               title="Open folder to browse and download specific files"
                               className="group flex cursor-pointer items-center gap-2.5 text-left"
                             >
-                              <div className="relative flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-amber-50">
-                                <Folder size={17} className="text-amber-600" />
-                                {item.backedUp && (
-                                  <span
-                                    title="Backed up"
-                                    className="absolute -bottom-1 -right-1 flex h-4 w-4 items-center justify-center rounded-full bg-white shadow-xs"
-                                  >
-                                    <CheckCircle2 size={13} className="text-emerald-600" />
-                                  </span>
-                                )}
-                              </div>
+                              {isActiveProgress && progress ? (
+                                <CircleProgress
+                                  percent={progress.percent}
+                                  size={32}
+                                  strokeWidth={3}
+                                  indeterminate={
+                                    progress.phase === 'scanning' ||
+                                    progress.phase === 'checking'
+                                  }
+                                  tone={(progress.failedFiles ?? 0) > 0 ? 'warning' : 'primary'}
+                                />
+                              ) : (
+                                <div className="relative flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-amber-50">
+                                  <Folder size={17} className="text-amber-600" />
+                                  {item.backedUp && (
+                                    <span
+                                      title="Backed up"
+                                      className="absolute -bottom-1 -right-1 flex h-4 w-4 items-center justify-center rounded-full bg-white shadow-xs"
+                                    >
+                                      <CheckCircle2 size={13} className="text-emerald-600" />
+                                    </span>
+                                  )}
+                                </div>
+                              )}
                               <span className="font-semibold text-foreground group-hover:text-primary group-hover:underline">
                                 {item.name}
                               </span>
                             </button>
                           ) : (
                             <div className="flex items-center gap-2.5">
-                              <div className="relative flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-slate-100">
-                                {isFolder ? (
-                                  <Folder size={17} className="text-amber-600" />
-                                ) : (
-                                  <FileText size={17} className="text-primary" />
-                                )}
-                                {item.backedUp && (
-                                  <span
-                                    title="Backed up"
-                                    className="absolute -bottom-1 -right-1 flex h-4 w-4 items-center justify-center rounded-full bg-white shadow-xs"
-                                  >
-                                    <CheckCircle2 size={13} className="text-emerald-600" />
-                                  </span>
-                                )}
-                              </div>
+                              {isActiveProgress && progress ? (
+                                <CircleProgress
+                                  percent={progress.percent}
+                                  size={32}
+                                  strokeWidth={3}
+                                  indeterminate={
+                                    progress.phase === 'scanning' ||
+                                    progress.phase === 'checking'
+                                  }
+                                  tone={(progress.failedFiles ?? 0) > 0 ? 'warning' : 'primary'}
+                                />
+                              ) : (
+                                <div className="relative flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-slate-100">
+                                  {isFolder ? (
+                                    <Folder size={17} className="text-amber-600" />
+                                  ) : (
+                                    <FileText size={17} className="text-primary" />
+                                  )}
+                                  {item.backedUp && (
+                                    <span
+                                      title="Backed up"
+                                      className="absolute -bottom-1 -right-1 flex h-4 w-4 items-center justify-center rounded-full bg-white shadow-xs"
+                                    >
+                                      <CheckCircle2 size={13} className="text-emerald-600" />
+                                    </span>
+                                  )}
+                                </div>
+                              )}
                               <span className="font-semibold text-foreground">{item.name}</span>
                             </div>
                           )}
@@ -877,13 +1144,15 @@ export function BackupPage({ role, onNotify }: BackupPageProps) {
                               </span>
                             </div>
                           ) : item.lastError ? (
-                            <span
-                              className="inline-flex items-center gap-1 text-xs font-medium text-destructive"
-                              title={item.lastError}
-                            >
-                              <AlertCircle size={13} />
-                              Failed
-                            </span>
+                            <div className="flex max-w-[230px] flex-col gap-0.5" title={item.lastError}>
+                              <span className="inline-flex items-center gap-1 text-xs font-medium text-destructive">
+                                <AlertCircle size={13} />
+                                Failed
+                              </span>
+                              <span className="truncate text-[11px] text-muted-foreground">
+                                {item.lastError}
+                              </span>
+                            </div>
                           ) : (
                             <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
                               <Clock size={13} />
@@ -911,7 +1180,7 @@ export function BackupPage({ role, onNotify }: BackupPageProps) {
                               type="button"
                               size="xs"
                               variant="outline"
-                              disabled={isBusy || (!item.backedUp && isEmployee)}
+                              disabled={isBusy || (!hasRemoteCopy && isEmployee)}
                               onClick={() => handleDownloadItem(item.id, item.name)}
                               title="Download this backup file or folder"
                             >

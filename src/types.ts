@@ -125,6 +125,17 @@ export interface BackupData {
   items: BackupItem[];
 }
 
+export type BackupFileStepStatus = 'active' | 'done' | 'skipped' | 'failed';
+
+export interface BackupFileProgressItem {
+  name: string;
+  status: BackupFileStepStatus;
+  percent: number;
+  sizeBytes: number;
+  bytesDone: number;
+  error?: string;
+}
+
 export interface BackupProgress {
   itemId: string;
   itemName: string;
@@ -132,6 +143,16 @@ export interface BackupProgress {
   doneFiles: number;
   totalFiles: number;
   percent: number;
+  currentFile?: string;
+  currentFilePercent?: number;
+  currentFileBytesDone?: number;
+  currentFileTotalBytes?: number;
+  failedFiles?: number;
+  skippedFiles?: number;
+  bytesDone?: number;
+  totalBytes?: number;
+  phase?: 'scanning' | 'checking' | 'transferring' | 'finalizing';
+  recentFiles?: BackupFileProgressItem[];
 }
 
 export interface BackupFolderEntry {
@@ -179,6 +200,42 @@ export interface SyncStatus {
   connectedClients?: ConnectedClient[];
 }
 
+export interface PdfExportOptions {
+  scope: 'all' | 'room' | 'location';
+  roomId?: string | null;
+  locationId?: string | null;
+  sortBy: 'title' | 'fileCode';
+  includeUnassigned: boolean;
+  includeEmpty: boolean;
+  pageBreakPerRoom: boolean;
+  pageBreakPerCupboard?: boolean;
+  groupByLetter?: boolean;
+}
+
+export interface PdfLabelItem {
+  mainText: string;
+  title?: string;
+  subtitle?: string;
+}
+
+export type PdfLabelPerPage = 1 | 2 | 4 | 8 | 12;
+
+export interface PdfLabelsOptions {
+  labels: PdfLabelItem[];
+  perPage: PdfLabelPerPage;
+  showCutLines: boolean;
+  title?: string;
+  suggestedFileName?: string;
+}
+
+export interface PdfExportResult {
+  ok: boolean;
+  canceled?: boolean;
+  filePath?: string;
+  fileCount?: number;
+  error?: string;
+}
+
 export interface FileMapApi {
   loadData: () => Promise<FileMapData>;
   saveBlueprint: (locations: OfficeLocation[]) => Promise<StorageInfo>;
@@ -187,6 +244,9 @@ export interface FileMapApi {
   importBson: (target: 'blueprint' | 'files') => Promise<BsonTransferResult>;
   importExcel: () => Promise<ExcelImportResult>;
   downloadSampleExcel: () => Promise<{ canceled?: boolean; filePath?: string }>;
+  exportPdf: (options: PdfExportOptions) => Promise<PdfExportResult>;
+  exportLabelsPdf: (options: PdfLabelsOptions) => Promise<PdfExportResult>;
+  openPdfFile: (filePath: string) => Promise<void>;
   getStorageInfo: () => Promise<StorageInfo>;
   openDataFolder: () => Promise<void>;
   getSyncStatus: () => Promise<SyncStatus>;

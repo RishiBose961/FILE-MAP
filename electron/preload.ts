@@ -7,6 +7,8 @@ import type {
   FileMapData,
   OfficeFile,
   OfficeLocation,
+  PdfExportOptions,
+  PdfLabelsOptions,
   SyncConfig,
   SyncStatus,
 } from '../src/types'
@@ -22,6 +24,11 @@ const fileMapApi: FileMapApi = {
     ipcRenderer.invoke('filemap:import-bson', target),
   importExcel: () => ipcRenderer.invoke('filemap:import-excel'),
   downloadSampleExcel: () => ipcRenderer.invoke('filemap:download-sample-excel'),
+  exportPdf: (options: PdfExportOptions) =>
+    ipcRenderer.invoke('filemap:export-pdf', options),
+  exportLabelsPdf: (options: PdfLabelsOptions) =>
+    ipcRenderer.invoke('filemap:export-labels-pdf', options),
+  openPdfFile: (filePath: string) => ipcRenderer.invoke('filemap:open-pdf', filePath),
   getStorageInfo: () => ipcRenderer.invoke('filemap:storage-info'),
   openDataFolder: () => ipcRenderer.invoke('filemap:open-data-folder'),
   getSyncStatus: () => ipcRenderer.invoke('filemap:sync-status'),
