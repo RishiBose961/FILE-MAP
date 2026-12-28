@@ -6,6 +6,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import type { BsonStore } from './bsonStore';
+import { toLocalMonthKey } from '../src/utils/backupPdfHelper';
+import {
+  getNormalizedDestinations,
+  normalizeBackupData,
+  resolveBackupDestination,
+} from '../src/utils/backupDestHelper';
+import { ZipStreamWriter, type ZipInputFile } from './zipBuilder';
 import type {
   BackupBrowseResult,
   BackupData,
@@ -13,6 +20,10 @@ import type {
   BackupFolderEntry,
   BackupItem,
   BackupProgress,
+  BackupReportFileEntry,
+  BackupReportFilesResult,
+  BackupZipRequest,
+  BackupZipResult,
   ConnectedClient,
   FileMapData,
   SyncConfig,
@@ -323,6 +334,192 @@ export async function collectBackupFiles(
 
   await walk(sourcePath, cleanBase);
   return { files, emptyDirs, totalBytes, scanErrors };
+}
+
+export function resolveItemBackupRootOnDisk(
+  backup: BackupData,
+  item: BackupItem,
+  opts?: { backupOnly?: boolean; clientIp?: string | null }
+): { path: string; source: 'backup' | 'source' } | null {
+  if (item.backupTargetPath && existsSync(item.backupTargetPath)) {
+    return { path: item.backupTargetPath, source: 'backup' };
+  }
+
+  const resolvedDest = resolveBackupDestination(backup, {
+    item,
+    clientIp: opts?.clientIp,
+  });
+  if (resolvedDest?.path) {
+    const candidate = path.join(resolvedDest.path, item.name);
+    if (existsSync(candidate)) {
+      return { path: candidate, source: 'backup' };
+    }
+  }
+
+  // Fallback: check all other configured destinations (in case item was moved/reassigned)
+  for (const d of getNormalizedDestinations(backup)) {
+    if (!d.path) continue;
+    const candidate = path.join(d.path, item.name);
+    if (existsSync(candidate)) {
+      return { path: candidate, source: 'backup' };
+    }
+  }
+
+  if (backup.destinationPath) {
+    const legacyCandidate = path.join(backup.destinationPath, item.name);
+    if (existsSync(legacyCandidate)) {
+      return { path: legacyCandidate, source: 'backup' };
+    }
+  }
+
+  if (!opts?.backupOnly && existsSync(item.sourcePath)) {
+    return { path: item.sourcePath, source: 'source' };
+  }
+
+  return null;
+}
+
+export async function collectBackupReportFiles(
+  backup: BackupData,
+  opts?: { backupOnly?: boolean }
+): Promise<BackupReportFileEntry[]> {
+  const results: BackupReportFileEntry[] = [];
+  for (const item of backup.items) {
+    const root = resolveItemBackupRootOnDisk(backup, item, {
+      backupOnly: opts?.backupOnly,
+    });
+    if (!root) continue;
+
+    const scan = await collectBackupFiles(root.path, '');
+    for (const f of scan.files) {
+      const rel = normalizePosixSubPath(f.relativePath) || item.name;
+      const fileName = rel.split('/').pop() || item.name;
+      const modifiedIso = new Date(f.mtimeMs).toISOString();
+      results.push({
+        itemId: item.id,
+        itemName: item.name,
+        itemKind: item.kind,
+        relativePath: rel,
+        fileName,
+        sizeBytes: f.sizeBytes,
+        modifiedAt: modifiedIso,
+        monthKey: toLocalMonthKey(f.mtimeMs),
+        lastBackedUpAt: item.lastBackedUpAt,
+        source: root.source,
+      });
+    }
+  }
+  return results;
+}
+
+export async function collectBackupZipEntries(
+  backup: BackupData,
+  req: BackupZipRequest,
+  opts?: { backupOnly?: boolean }
+): Promise<{
+  files: ZipInputFile[];
+  emptyDirs: string[];
+  label: string;
+  suggestedFileName: string;
+}> {
+  const dateTag = new Date().toISOString().slice(0, 10);
+  const sanitizeZipSlug = (s: string) =>
+    s
+      .replace(/[<>:"/\\|?*]+/g, '-')
+      .trim()
+      .slice(0, 60);
+
+  const files: ZipInputFile[] = [];
+  const emptyDirs: string[] = [];
+
+  if (req.mode === 'entry' && req.itemId && req.subPath) {
+    const item = backup.items.find((i) => i.id === req.itemId);
+    if (!item) throw new Error('Backup item not found.');
+    const root = resolveItemBackupRootOnDisk(backup, item, { backupOnly: opts?.backupOnly });
+    if (!root) throw new Error('Backed up folder not found on disk.');
+    const subPath = normalizePosixSubPath(req.subPath);
+    const targetPath = resolveSafePath(root.path, subPath);
+    if (!targetPath || !existsSync(targetPath)) {
+      throw new Error('Selected file or folder not found on disk.');
+    }
+    const baseName = subPath.split('/').filter(Boolean).pop() || item.name;
+    const scan = await collectBackupFiles(targetPath, baseName);
+    for (const f of scan.files) {
+      files.push({
+        entryName: normalizePosixSubPath(f.relativePath) || baseName,
+        fullPath: f.fullPath,
+        sizeBytes: f.sizeBytes,
+        mtimeMs: f.mtimeMs,
+      });
+    }
+    emptyDirs.push(...scan.emptyDirs);
+    return {
+      files,
+      emptyDirs,
+      label: baseName,
+      suggestedFileName: `${sanitizeZipSlug(baseName) || 'backup'}.zip`,
+    };
+  }
+
+  if (req.mode === 'item' && req.itemId) {
+    const item = backup.items.find((i) => i.id === req.itemId);
+    if (!item) throw new Error('Backup item not found.');
+    const root = resolveItemBackupRootOnDisk(backup, item, { backupOnly: opts?.backupOnly });
+    if (!root) throw new Error('Backed up item not found on disk.');
+    const scan = await collectBackupFiles(root.path, item.name);
+    for (const f of scan.files) {
+      files.push({
+        entryName: normalizePosixSubPath(f.relativePath) || item.name,
+        fullPath: f.fullPath,
+        sizeBytes: f.sizeBytes,
+        mtimeMs: f.mtimeMs,
+      });
+    }
+    emptyDirs.push(...scan.emptyDirs);
+    return {
+      files,
+      emptyDirs,
+      label: item.name,
+      suggestedFileName: `${sanitizeZipSlug(item.name) || 'backup'}.zip`,
+    };
+  }
+
+  // mode === 'all' (optionally filtered by destinationId)
+  const dests = getNormalizedDestinations(backup);
+  const defaultDest = dests.find((d) => d.isDefault) ?? dests[0];
+  const filterDest =
+    req.destinationId && req.destinationId !== 'all'
+      ? dests.find((d) => d.id === req.destinationId)
+      : null;
+
+  const targetItems = filterDest
+    ? backup.items.filter((i) => (i.destinationId || defaultDest?.id || '') === filterDest.id)
+    : backup.items;
+
+  const multipleDests = !filterDest && dests.length > 1;
+  for (const item of targetItems) {
+    const root = resolveItemBackupRootOnDisk(backup, item, { backupOnly: opts?.backupOnly });
+    if (!root) continue;
+    const dest = resolveBackupDestination(backup, { item });
+    const prefix = multipleDests && dest ? `${dest.name}/${item.name}` : item.name;
+    const scan = await collectBackupFiles(root.path, prefix);
+    for (const f of scan.files) {
+      files.push({
+        entryName: normalizePosixSubPath(f.relativePath) || prefix,
+        fullPath: f.fullPath,
+        sizeBytes: f.sizeBytes,
+        mtimeMs: f.mtimeMs,
+      });
+    }
+    emptyDirs.push(...scan.emptyDirs);
+  }
+
+  const label = filterDest ? `${filterDest.name} Backups` : 'All Backups';
+  const slug = filterDest
+    ? `filemap-${sanitizeZipSlug(filterDest.name).toLowerCase()}-backups-${dateTag}.zip`
+    : `filemap-all-backups-${dateTag}.zip`;
+
+  return { files, emptyDirs, label, suggestedFileName: slug };
 }
 
 async function copySingleFileWithProgress(
@@ -847,6 +1044,58 @@ function getLocalLanIps(): string[] {
   return ips;
 }
 
+function getReqClientIp(req: http.IncomingMessage): string {
+  return (req.socket.remoteAddress ?? '').replace(/^::ffff:/, '').trim();
+}
+
+function getReqDeviceId(req: http.IncomingMessage): string | null {
+  const rawHdr = req.headers['x-device-id'];
+  const hdr = (Array.isArray(rawHdr) ? rawHdr[0] : rawHdr ?? '').trim();
+  if (hdr) return hdr;
+  try {
+    const parsed = new URL(req.url ?? '/', 'http://localhost');
+    const q = (parsed.searchParams.get('deviceId') ?? '').trim();
+    return q || null;
+  } catch {
+    return null;
+  }
+}
+
+function isBackupItemVisibleToDevice(
+  item: BackupItem,
+  backup: BackupData,
+  deviceId: string | null,
+  clientIp: string | null
+): boolean {
+  if (!deviceId) return true;
+  if (item.ownerDeviceId) {
+    return item.ownerDeviceId === deviceId;
+  }
+  // Legacy item without ownerDeviceId: only visible if its destination is assigned to this client's IP
+  if (clientIp) {
+    const cleanIp = clientIp.replace(/^::ffff:/, '').trim();
+    const dest = resolveBackupDestination(backup, { item });
+    if (dest?.assignedIp && dest.assignedIp.replace(/^::ffff:/, '').trim() === cleanIp) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function filterBackupForDevice(
+  backup: BackupData,
+  deviceId: string | null,
+  clientIp: string | null
+): BackupData {
+  if (!deviceId) return backup;
+  return {
+    ...backup,
+    items: backup.items.filter((item) =>
+      isBackupItemVisibleToDevice(item, backup, deviceId, clientIp)
+    ),
+  };
+}
+
 function buildBaseUrl(adminIp: string, port: number): string {
   const raw = adminIp.trim().replace(/^https?:\/\//i, '').replace(/\/+$/, '');
   if (!raw) return '';
@@ -1118,8 +1367,11 @@ export class SyncManager {
         if (req.method === 'GET' && url === '/api/bson/backup') {
           this.recordClient(req, 'Synced backup.bson');
           void this.emitStatus();
+          const deviceId = getReqDeviceId(req);
+          const clientIp = getReqClientIp(req);
           const backup = await this.store.loadBackupData();
-          const buf = BSON.serialize(backup);
+          const scoped = filterBackupForDevice(backup, deviceId, clientIp);
+          const buf = BSON.serialize(scoped);
           res.writeHead(200, {
             'Content-Type': 'application/octet-stream',
             'Content-Length': buf.byteLength,
@@ -1130,9 +1382,24 @@ export class SyncManager {
 
         if (req.method === 'POST' && url === '/api/backup/check') {
           this.recordClient(req, 'Checking backup files');
+          const clientIp = (req.socket.remoteAddress ?? '').replace(/^::ffff:/, '');
           const backup = await this.store.loadBackupData();
-          if (!backup.destinationPath) {
-            req.resume();
+          const chunks: Buffer[] = [];
+          for await (const chunk of req) {
+            chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+          }
+          const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
+            itemId?: string;
+            destinationId?: string;
+            files?: { relativePath?: string; sizeBytes?: number; mtimeMs?: number }[];
+          };
+          const item = body.itemId ? backup.items.find((i) => i.id === body.itemId) : null;
+          const dest = resolveBackupDestination(backup, {
+            item,
+            destinationId: body.destinationId,
+            clientIp,
+          });
+          if (!dest?.path) {
             res.writeHead(400, { 'Content-Type': 'application/json', 'Connection': 'close' });
             res.end(
               JSON.stringify({
@@ -1141,13 +1408,6 @@ export class SyncManager {
             );
             return;
           }
-          const chunks: Buffer[] = [];
-          for await (const chunk of req) {
-            chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-          }
-          const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
-            files?: { relativePath?: string; sizeBytes?: number; mtimeMs?: number }[];
-          };
           const list = Array.isArray(body.files) ? body.files : [];
           const skip: string[] = [];
           for (let i = 0; i < list.length; i += 1) {
@@ -1156,7 +1416,7 @@ export class SyncManager {
             }
             const f = list[i];
             if (!f.relativePath) continue;
-            const targetPath = resolveSafePath(backup.destinationPath, f.relativePath);
+            const targetPath = resolveSafePath(dest.path, f.relativePath);
             if (!targetPath) continue;
             if (
               typeof f.sizeBytes === 'number' &&
@@ -1172,17 +1432,30 @@ export class SyncManager {
         }
 
         if (req.method === 'POST' && url === '/api/backup/upload') {
-          req.setTimeout(30000, () => {
+          req.setTimeout(60000, () => {
             req.destroy(new Error('Upload request timed out on Admin'));
           });
           this.recordClient(req, 'Uploading backup file');
+          const clientIp = (req.socket.remoteAddress ?? '').replace(/^::ffff:/, '');
           const rawRel = req.headers['x-relative-path'];
           const relPath = decodeURIComponent(
             Array.isArray(rawRel) ? rawRel[0] : rawRel ?? ''
           ).replace(/^[/\\]+/, '');
+          const rawItemId = Array.isArray(req.headers['x-item-id'])
+            ? req.headers['x-item-id'][0]
+            : req.headers['x-item-id'];
+          const rawDestId = Array.isArray(req.headers['x-destination-id'])
+            ? req.headers['x-destination-id'][0]
+            : req.headers['x-destination-id'];
 
           const backup = await this.store.loadBackupData();
-          if (!backup.destinationPath) {
+          const item = rawItemId ? backup.items.find((i) => i.id === rawItemId) : null;
+          const dest = resolveBackupDestination(backup, {
+            item,
+            destinationId: rawDestId || null,
+            clientIp,
+          });
+          if (!dest?.path) {
             req.resume();
             res.writeHead(400, { 'Content-Type': 'application/json', 'Connection': 'close' });
             res.end(
@@ -1193,7 +1466,7 @@ export class SyncManager {
             return;
           }
 
-          const targetPath = relPath ? resolveSafePath(backup.destinationPath, relPath) : null;
+          const targetPath = relPath ? resolveSafePath(dest.path, relPath) : null;
           if (!targetPath) {
             req.resume();
             res.writeHead(400, { 'Content-Type': 'application/json', 'Connection': 'close' });
@@ -1257,27 +1530,98 @@ export class SyncManager {
           return;
         }
 
+        if (req.method === 'GET' && url === '/api/backup/report-files') {
+          this.recordClient(req, 'Generating backup report');
+          const deviceId = getReqDeviceId(req);
+          const clientIp = getReqClientIp(req);
+          const backup = await this.store.loadBackupData();
+          const scoped = filterBackupForDevice(backup, deviceId, clientIp);
+          const files = await collectBackupReportFiles(scoped, { backupOnly: true });
+          this.emitStatusThrottled();
+          res.writeHead(200, { 'Content-Type': 'application/json', 'Connection': 'close' });
+          res.end(JSON.stringify({ ok: true, files }));
+          return;
+        }
+
+        if (req.method === 'GET' && url === '/api/backup/zip') {
+          this.recordClient(req, 'Downloading backup ZIP');
+          const deviceId = getReqDeviceId(req);
+          const clientIp = getReqClientIp(req);
+          const parsedUrl = new URL(req.url ?? '/', 'http://localhost');
+          const modeParam = parsedUrl.searchParams.get('mode');
+          const mode: BackupZipRequest['mode'] =
+            modeParam === 'item' || modeParam === 'entry' ? modeParam : 'all';
+          const itemId = parsedUrl.searchParams.get('itemId') ?? undefined;
+          const subPath = parsedUrl.searchParams.get('subPath') ?? undefined;
+          const destinationId = parsedUrl.searchParams.get('destinationId') ?? undefined;
+
+          const backup = await this.store.loadBackupData();
+          const scoped = filterBackupForDevice(backup, deviceId, clientIp);
+          if (itemId && !scoped.items.some((i) => i.id === itemId)) {
+            res.writeHead(403, { 'Content-Type': 'application/json', 'Connection': 'close' });
+            res.end(JSON.stringify({ error: 'Access denied to this backup item' }));
+            return;
+          }
+          const bundle = await collectBackupZipEntries(
+            scoped,
+            { mode, itemId, subPath, destinationId },
+            { backupOnly: true }
+          );
+
+          res.writeHead(200, {
+            'Content-Type': 'application/zip',
+            'Connection': 'close',
+            'Content-Disposition': `attachment; filename="${bundle.suggestedFileName.replace(/"/g, '')}"`,
+            'x-zip-file-count': String(bundle.files.length),
+          });
+          this.emitStatusThrottled();
+
+          const writer = new ZipStreamWriter(res);
+          for (const dir of bundle.emptyDirs) {
+            await writer.addEmptyDir(dir);
+          }
+          for (const file of bundle.files) {
+            if (res.destroyed) break;
+            await yieldEventLoop();
+            try {
+              await writer.addFile(file.entryName, file.fullPath, file.mtimeMs, file.sizeBytes);
+            } catch {
+              // Skip unreadable/locked files cleanly
+            }
+          }
+          if (!res.destroyed) {
+            await writer.finalize();
+            res.end();
+          }
+          return;
+        }
+
         if (req.method === 'GET' && url === '/api/backup/browse') {
           this.recordClient(req, 'Browsing backup folder');
+          const deviceId = getReqDeviceId(req);
+          const clientIp = getReqClientIp(req);
           const parsedUrl = new URL(req.url ?? '/', 'http://localhost');
           const itemId = parsedUrl.searchParams.get('itemId') ?? '';
           const subPath = parsedUrl.searchParams.get('subPath') ?? '';
           const backup = await this.store.loadBackupData();
           const item = backup.items.find((i) => i.id === itemId);
-          if (!item || !backup.destinationPath) {
+          if (!item) {
             res.writeHead(404, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ error: 'Backup item not found on Admin' }));
             return;
           }
-          const rootTarget =
-            item.backupTargetPath && existsSync(item.backupTargetPath)
-              ? item.backupTargetPath
-              : path.join(backup.destinationPath, item.name);
-          if (!existsSync(rootTarget)) {
+          if (!isBackupItemVisibleToDevice(item, backup, deviceId, clientIp)) {
+            res.writeHead(403, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'Access denied to this backup folder' }));
+            return;
+          }
+          const root = resolveItemBackupRootOnDisk(backup, item, { backupOnly: true });
+          if (!root) {
             res.writeHead(404, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ error: 'Backed up folder not found on Admin disk' }));
             return;
           }
+          const rootTarget = root.path;
           const resolved = resolveSafePath(rootTarget, subPath);
           if (!resolved) {
             res.writeHead(400, { 'Content-Type': 'application/json' });
@@ -1309,25 +1653,30 @@ export class SyncManager {
 
         if (req.method === 'GET' && url === '/api/backup/files') {
           this.recordClient(req, 'Listing backup files');
+          const deviceId = getReqDeviceId(req);
+          const clientIp = getReqClientIp(req);
           const parsedUrl = new URL(req.url ?? '/', 'http://localhost');
           const itemId = parsedUrl.searchParams.get('itemId') ?? '';
           const rawSubPath = parsedUrl.searchParams.get('subPath') ?? '';
           const backup = await this.store.loadBackupData();
           const item = backup.items.find((i) => i.id === itemId);
-          if (!item || !backup.destinationPath) {
+          if (!item) {
             res.writeHead(404, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ error: 'Backup item not found on Admin' }));
             return;
           }
-          const rootTarget =
-            item.backupTargetPath && existsSync(item.backupTargetPath)
-              ? item.backupTargetPath
-              : path.join(backup.destinationPath, item.name);
-          if (!existsSync(rootTarget)) {
+          if (!isBackupItemVisibleToDevice(item, backup, deviceId, clientIp)) {
+            res.writeHead(403, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ error: 'Access denied to this backup item' }));
+            return;
+          }
+          const root = resolveItemBackupRootOnDisk(backup, item, { backupOnly: true });
+          if (!root) {
             res.writeHead(404, { 'Content-Type': 'application/json' });
             res.end(JSON.stringify({ error: 'Backed up files not found on Admin disk' }));
             return;
           }
+          const rootTarget = root.path;
           const subPath = normalizePosixSubPath(rawSubPath);
           const scanTarget = resolveSafePath(rootTarget, subPath);
           if (!scanTarget || !existsSync(scanTarget)) {
@@ -1362,16 +1711,13 @@ export class SyncManager {
 
         if (req.method === 'GET' && url === '/api/backup/file') {
           this.recordClient(req, 'Downloading backup file');
+          const deviceId = getReqDeviceId(req);
+          const clientIp = getReqClientIp(req);
           const parsedUrl = new URL(req.url ?? '/', 'http://localhost');
           const itemId = parsedUrl.searchParams.get('itemId') ?? '';
           const subPath = parsedUrl.searchParams.get('subPath') ?? '';
           const relPath = (parsedUrl.searchParams.get('rel') ?? '').replace(/^[/\\]+/, '');
           const backup = await this.store.loadBackupData();
-          if (!backup.destinationPath) {
-            res.writeHead(400, { 'Content-Type': 'application/json' });
-            res.end(JSON.stringify({ error: 'Admin backup location not configured' }));
-            return;
-          }
 
           let fullPath: string | null = null;
           if (itemId && subPath) {
@@ -1381,13 +1727,30 @@ export class SyncManager {
               res.end(JSON.stringify({ error: 'Backup item not found on Admin' }));
               return;
             }
-            const rootTarget =
-              item.backupTargetPath && existsSync(item.backupTargetPath)
-                ? item.backupTargetPath
-                : path.join(backup.destinationPath, item.name);
-            fullPath = resolveSafePath(rootTarget, subPath);
+            if (!isBackupItemVisibleToDevice(item, backup, deviceId, clientIp)) {
+              res.writeHead(403, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ error: 'Access denied to this backup file' }));
+              return;
+            }
+            const root = resolveItemBackupRootOnDisk(backup, item, { backupOnly: true });
+            if (!root) {
+              res.writeHead(404, { 'Content-Type': 'application/json' });
+              res.end(JSON.stringify({ error: 'Backed up file not found on Admin disk' }));
+              return;
+            }
+            fullPath = resolveSafePath(root.path, subPath);
           } else if (relPath) {
-            fullPath = resolveSafePath(backup.destinationPath, relPath);
+            for (const d of getNormalizedDestinations(backup)) {
+              if (!d.path) continue;
+              const candidate = resolveSafePath(d.path, relPath);
+              if (candidate && existsSync(candidate)) {
+                fullPath = candidate;
+                break;
+              }
+            }
+            if (!fullPath && backup.destinationPath) {
+              fullPath = resolveSafePath(backup.destinationPath, relPath);
+            }
           }
 
           if (!fullPath) {
@@ -1427,36 +1790,46 @@ export class SyncManager {
 
         if (req.method === 'POST' && url === '/api/backup/mark-done') {
           this.recordClient(req, 'Completed backup upload');
+          const deviceId = getReqDeviceId(req);
+          const clientIp = getReqClientIp(req);
           const chunks: Buffer[] = [];
           for await (const chunk of req) {
             chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
           }
           const body = JSON.parse(Buffer.concat(chunks).toString('utf8')) as {
             itemId?: string;
+            destinationId?: string | null;
             lastError?: string | null;
             partial?: boolean;
           };
-          const backup = await this.store.loadBackupData();
           const now = new Date().toISOString();
-          const items = backup.items.map((item) =>
-            item.id === body.itemId
-              ? {
-                  ...item,
-                  backedUp: body.partial ? false : true,
-                  lastBackedUpAt: now,
-                  backupTargetPath: backup.destinationPath
-                    ? path.join(backup.destinationPath, item.name)
-                    : item.backupTargetPath,
-                  lastError: body.lastError ?? null,
-                }
-              : item
-          );
-          const next = { ...backup, items };
-          await this.store.saveBackupData(next);
+          const next = await this.store.mutateBackupData((backup) => {
+            const items = backup.items.map((item) => {
+              if (item.id !== body.itemId) return item;
+              const dest = resolveBackupDestination(backup, {
+                item,
+                destinationId: body.destinationId,
+                clientIp,
+              });
+              return {
+                ...item,
+                destinationId: dest?.id ?? item.destinationId ?? null,
+                ownerDeviceId: item.ownerDeviceId || deviceId || undefined,
+                backedUp: body.partial ? false : true,
+                lastBackedUpAt: now,
+                backupTargetPath: dest?.path
+                  ? path.join(dest.path, item.name)
+                  : item.backupTargetPath,
+                lastError: body.lastError ?? null,
+              };
+            });
+            return { ...backup, items };
+          });
           this.onBackupUpdated(next);
           void this.emitStatus();
 
-          const reply = BSON.serialize(next);
+          const scopedReply = filterBackupForDevice(next, deviceId, clientIp);
+          const reply = BSON.serialize(scopedReply);
           res.writeHead(200, {
             'Content-Type': 'application/octet-stream',
             'Content-Length': reply.byteLength,
@@ -1467,27 +1840,72 @@ export class SyncManager {
 
         if (req.method === 'POST' && url === '/api/sync') {
           this.recordClient(req, 'Synced changes');
+          const deviceId = getReqDeviceId(req);
+          const clientIp = getReqClientIp(req);
           const chunks: Buffer[] = [];
           for await (const chunk of req) {
             chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
           }
           const bodyBuf = Buffer.concat(chunks);
           const decoded = BSON.deserialize(bodyBuf) as { ops?: SyncOperation[] };
-          const ops = Array.isArray(decoded.ops) ? decoded.ops : [];
+          const rawOps = Array.isArray(decoded.ops) ? decoded.ops : [];
+
+          // Enforce device isolation on backup ops when deviceId is provided
+          let ops = rawOps;
+          if (deviceId) {
+            const currentBackup = await this.store.loadBackupData();
+            ops = rawOps
+              .map((op) => {
+                if (op.type === 'upsert_backup_item' && op.item) {
+                  return {
+                    ...op,
+                    item: { ...op.item, ownerDeviceId: op.item.ownerDeviceId || deviceId },
+                  };
+                }
+                if (op.type === 'replace_backup' && op.backup) {
+                  return {
+                    ...op,
+                    backup: {
+                      ...op.backup,
+                      items: (op.backup.items ?? []).map((it) => ({
+                        ...it,
+                        ownerDeviceId: it.ownerDeviceId || deviceId,
+                      })),
+                    },
+                  };
+                }
+                return op;
+              })
+              .filter((op) => {
+                if (op.type === 'delete_backup_item') {
+                  const target = currentBackup.items.find((i) => i.id === op.itemId);
+                  return !target || isBackupItemVisibleToDevice(target, currentBackup, deviceId, clientIp);
+                }
+                return true;
+              });
+          }
 
           const updated = await this.store.applySyncOperations(ops);
           const updatedBackup = await this.store.loadBackupData();
           this.lastSyncedAt = new Date().toISOString();
           this.onDataUpdated(updated);
-          if (ops.some((o) => o.type === 'replace_backup')) {
+          if (
+            ops.some(
+              (o) =>
+                o.type === 'replace_backup' ||
+                o.type === 'upsert_backup_item' ||
+                o.type === 'delete_backup_item'
+            )
+          ) {
             this.onBackupUpdated(updatedBackup);
           }
           void this.emitStatus();
 
+          const scopedReplyBackup = filterBackupForDevice(updatedBackup, deviceId, clientIp);
           const reply = BSON.serialize({
             ok: true,
             data: updated,
-            backup: updatedBackup,
+            backup: scopedReplyBackup,
           });
           res.writeHead(200, {
             'Content-Type': 'application/octet-stream',
@@ -1527,6 +1945,7 @@ export class SyncManager {
 
   private async fetchSkipSetFromAdmin(
     baseUrl: string,
+    item: BackupItem,
     files: CollectedBackupFile[]
   ): Promise<Set<string>> {
     const skipSet = new Set<string>();
@@ -1538,6 +1957,8 @@ export class SyncManager {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'Connection': 'close' },
           body: JSON.stringify({
+            itemId: item.id,
+            destinationId: item.destinationId ?? undefined,
             files: slice.map((f) => ({
               relativePath: f.relativePath,
               sizeBytes: f.sizeBytes,
@@ -1567,7 +1988,7 @@ export class SyncManager {
 
   private streamUploadFile(
     baseUrl: string,
-    itemId: string,
+    item: BackupItem,
     file: CollectedBackupFile,
     onBytes?: (bytesSent: number) => void
   ): Promise<{ ok: boolean; skipped: boolean }> {
@@ -1613,7 +2034,8 @@ export class SyncManager {
             'Connection': 'close',
             'Content-Type': 'application/octet-stream',
             'Content-Length': String(file.sizeBytes),
-            'x-item-id': itemId,
+            'x-item-id': item.id,
+            'x-destination-id': item.destinationId ?? '',
             'x-relative-path': encodeURIComponent(file.relativePath),
             'x-file-size': String(file.sizeBytes),
             'x-file-mtime': String(Math.round(file.mtimeMs)),
@@ -1677,6 +2099,7 @@ export class SyncManager {
       return 'skipped';
     }
 
+    const myDeviceId = await this.store.getDeviceId();
     await fs.mkdir(path.dirname(outPath), { recursive: true });
     await withRetry(async () => {
       const tmpPath = makeTempPartPath(outPath);
@@ -1719,7 +2142,10 @@ export class SyncManager {
               path: `${urlObj.pathname}${urlObj.search}`,
               agent: false, // Fresh socket per file — no stale keep-alive hangs
               timeout: 25000,
-              headers: { 'Connection': 'close' },
+              headers: {
+                'Connection': 'close',
+                'x-device-id': myDeviceId,
+              },
             },
             (res) => {
               const status = res.statusCode ?? 0;
@@ -1853,7 +2279,7 @@ export class SyncManager {
       recentFiles: [],
     });
 
-    const skipSet = await this.fetchSkipSetFromAdmin(baseUrl, scan.files);
+    const skipSet = await this.fetchSkipSetFromAdmin(baseUrl, item, scan.files);
 
     let doneFiles = 0;
     let uploadedFiles = 0;
@@ -1931,7 +2357,7 @@ export class SyncManager {
       try {
         const res = await withRetry(
           () =>
-            this.streamUploadFile(baseUrl, item.id, file, (sent) => {
+            this.streamUploadFile(baseUrl, item, file, (sent) => {
               const pct =
                 file.sizeBytes > 0
                   ? Math.min(100, Math.round((sent / file.sizeBytes) * 100))
@@ -2013,11 +2439,17 @@ export class SyncManager {
 
     let updated: BackupData | null = null;
     try {
+      const myDeviceId = await this.store.getDeviceId();
       const doneRes = await fetch(`${baseUrl}/api/backup/mark-done`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'Connection': 'close' },
+        headers: {
+          'Content-Type': 'application/json',
+          'Connection': 'close',
+          'x-device-id': myDeviceId,
+        },
         body: JSON.stringify({
           itemId: item.id,
+          destinationId: item.destinationId ?? null,
           partial: hasFailures,
           lastError: errorSummary,
         }),
@@ -2094,11 +2526,14 @@ export class SyncManager {
     const baseUrl = buildBaseUrl(this.config.adminIp, this.config.port);
     if (!baseUrl) return;
 
+    const myDeviceId = await this.store.getDeviceId();
     const localBackup = await this.store.loadBackupData();
     const now = Date.now();
+    // Only auto-upload items owned by this PC (prevents Employee B from hijacking Employee A's items!)
     const pendingItems = localBackup.items.filter(
       (item: BackupItem) =>
         !item.backedUp &&
+        (!item.ownerDeviceId || item.ownerDeviceId === myDeviceId) &&
         existsSync(item.sourcePath) &&
         (this.uploadCooldownUntil.get(item.id) ?? 0) <= now
     );
@@ -2149,9 +2584,13 @@ export class SyncManager {
         totalBytes: 0,
       });
 
+      const myDeviceId = await this.store.getDeviceId();
       const listRes = await fetch(
-        `${baseUrl}/api/backup/files?itemId=${encodeURIComponent(item.id)}`,
-        { signal: AbortSignal.timeout(60000) }
+        `${baseUrl}/api/backup/files?itemId=${encodeURIComponent(item.id)}&deviceId=${encodeURIComponent(myDeviceId)}`,
+        {
+          headers: { 'x-device-id': myDeviceId },
+          signal: AbortSignal.timeout(60000),
+        }
       );
       if (!listRes.ok) {
         const errText = await listRes.text();
@@ -2353,6 +2792,198 @@ export class SyncManager {
     }
   }
 
+  async downloadBackupZipFromAdmin(
+    zipReq: BackupZipRequest,
+    savePath: string,
+    label: string
+  ): Promise<BackupZipResult> {
+    const baseUrl = buildBaseUrl(this.config.adminIp, this.config.port);
+    if (!baseUrl) {
+      return { ok: false, error: 'Admin IP is not configured.' };
+    }
+    const myDeviceId = await this.store.getDeviceId();
+    const params = new URLSearchParams();
+    params.set('mode', zipReq.mode);
+    params.set('deviceId', myDeviceId);
+    if (zipReq.itemId) params.set('itemId', zipReq.itemId);
+    if (zipReq.subPath) params.set('subPath', zipReq.subPath);
+    if (zipReq.destinationId) params.set('destinationId', zipReq.destinationId);
+
+    const tmpPath = makeTempPartPath(savePath);
+    try {
+      await fs.mkdir(path.dirname(savePath), { recursive: true });
+      this.emitProgressSafe({
+        itemId: zipReq.itemId || '__zip__',
+        itemName: `${label}.zip`,
+        mode: 'download',
+        doneFiles: 0,
+        totalFiles: 1,
+        percent: 0,
+        phase: 'scanning',
+        currentFile: 'Preparing ZIP on Admin...',
+        currentFilePercent: 0,
+        currentFileBytesDone: 0,
+        currentFileTotalBytes: 0,
+        bytesDone: 0,
+        totalBytes: 0,
+      });
+
+      const fileCount = await new Promise<number>((resolve, reject) => {
+        let settled = false;
+        let receivedBytes = 0;
+        let lastEmitAt = 0;
+        const urlObj = new URL(`${baseUrl}/api/backup/zip?${params.toString()}`);
+        let ws: ReturnType<typeof createWriteStream> | null = null;
+
+        const done = (err?: unknown, count = 0) => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(stallTimer);
+          if (err) {
+            req.destroy();
+            if (ws) ws.destroy();
+            reject(err);
+          } else {
+            resolve(count);
+          }
+        };
+
+        const resetStall = () => {
+          clearTimeout(stallTimer);
+          stallTimer = setTimeout(() => {
+            done(new Error('ZIP download stalled (no data for 45s)'));
+          }, 45000);
+        };
+
+        let stallTimer = setTimeout(() => {
+          done(new Error('ZIP download stalled (no data for 45s)'));
+        }, 45000);
+
+        const req = http.get(
+          {
+            hostname: urlObj.hostname,
+            port: urlObj.port || 80,
+            path: `${urlObj.pathname}${urlObj.search}`,
+            agent: false,
+            timeout: 45000,
+            headers: {
+              'Connection': 'close',
+              'x-device-id': myDeviceId,
+            },
+          },
+          (res) => {
+            const status = res.statusCode ?? 0;
+            if (status < 200 || status >= 300) {
+              res.resume();
+              done(
+                new Error(
+                  status === 404
+                    ? 'Please update & restart the Admin app to enable ZIP downloads.'
+                    : `ZIP download failed (HTTP ${status})`
+                )
+              );
+              return;
+            }
+            const headerCount = Number(res.headers['x-zip-file-count'] ?? 0);
+            ws = createWriteStream(tmpPath);
+            ws.on('error', (err) => done(err));
+            ws.on('finish', () => done(undefined, Number.isFinite(headerCount) ? headerCount : 0));
+
+            res.on('data', (chunk) => {
+              resetStall();
+              receivedBytes += Buffer.isBuffer(chunk) ? chunk.length : Buffer.byteLength(chunk);
+              const now = Date.now();
+              if (now - lastEmitAt >= 100) {
+                lastEmitAt = now;
+                this.emitProgressSafe({
+                  itemId: zipReq.itemId || '__zip__',
+                  itemName: `${label}.zip`,
+                  mode: 'download',
+                  doneFiles: 0,
+                  totalFiles: headerCount || 1,
+                  percent: 50,
+                  phase: 'transferring',
+                  currentFile: `Receiving ZIP (${(receivedBytes / (1024 * 1024)).toFixed(1)} MB)...`,
+                  currentFilePercent: 50,
+                  currentFileBytesDone: receivedBytes,
+                  currentFileTotalBytes: 0,
+                  bytesDone: receivedBytes,
+                  totalBytes: 0,
+                });
+              }
+            });
+            res.on('error', (err) => done(err));
+            res.on('aborted', () => done(new Error('ZIP download aborted by Admin')));
+            res.pipe(ws);
+          }
+        );
+
+        req.on('timeout', () => done(new Error('ZIP download timed out')));
+        req.on('error', (err) => done(err));
+      });
+
+      await fs.mkdir(path.dirname(savePath), { recursive: true });
+      await withRetry(() => fs.rename(tmpPath, savePath), 3);
+
+      this.emitProgressSafe({
+        itemId: zipReq.itemId || '__zip__',
+        itemName: `${label}.zip`,
+        mode: 'download',
+        doneFiles: fileCount || 1,
+        totalFiles: fileCount || 1,
+        percent: 100,
+        phase: 'finalizing',
+        currentFile: 'ZIP saved',
+        currentFilePercent: 100,
+        bytesDone: 0,
+        totalBytes: 0,
+      });
+
+      return { ok: true, savedPath: savePath, fileCount };
+    } catch (err) {
+      await fs.unlink(tmpPath).catch(() => {});
+      return { ok: false, error: getErrorMessage(err) };
+    } finally {
+      this.scheduleClearProgress(1200);
+    }
+  }
+
+  async getBackupReportFilesFromAdmin(): Promise<BackupReportFilesResult> {
+    const baseUrl = buildBaseUrl(this.config.adminIp, this.config.port);
+    if (!baseUrl) {
+      return { ok: false, error: 'Admin IP is not configured.' };
+    }
+    try {
+      const myDeviceId = await this.store.getDeviceId();
+      const res = await fetch(
+        `${baseUrl}/api/backup/report-files?deviceId=${encodeURIComponent(myDeviceId)}`,
+        {
+          headers: { 'x-device-id': myDeviceId },
+          signal: AbortSignal.timeout(60000),
+        }
+      );
+      if (!res.ok) {
+        return {
+          ok: false,
+          error:
+            res.status === 404
+              ? 'Please update & restart the Admin app to generate backup PDF reports.'
+              : `Failed to load backup files from Admin (${res.status})`,
+        };
+      }
+      const data = (await res.json()) as Partial<BackupReportFilesResult>;
+      return {
+        ok: true,
+        files: Array.isArray(data.files) ? data.files : [],
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        error: getErrorMessage(err),
+      };
+    }
+  }
+
   async browseBackupFolderFromAdmin(
     item: BackupItem,
     rawSubPath = ''
@@ -2363,9 +2994,13 @@ export class SyncManager {
     }
     const subPath = normalizePosixSubPath(rawSubPath);
     try {
+      const myDeviceId = await this.store.getDeviceId();
       const res = await fetch(
-        `${baseUrl}/api/backup/browse?itemId=${encodeURIComponent(item.id)}&subPath=${encodeURIComponent(subPath)}`,
-        { signal: AbortSignal.timeout(10000) }
+        `${baseUrl}/api/backup/browse?itemId=${encodeURIComponent(item.id)}&subPath=${encodeURIComponent(subPath)}&deviceId=${encodeURIComponent(myDeviceId)}`,
+        {
+          headers: { 'x-device-id': myDeviceId },
+          signal: AbortSignal.timeout(10000),
+        }
       );
       const data = (await res.json()) as Partial<BackupBrowseResult>;
       if (!res.ok || !data.ok) {
@@ -2501,9 +3136,13 @@ export class SyncManager {
         totalBytes: 0,
       });
 
+      const myDeviceId = await this.store.getDeviceId();
       const listRes = await fetch(
-        `${baseUrl}/api/backup/files?itemId=${encodeURIComponent(item.id)}&subPath=${encodeURIComponent(relPath)}`,
-        { signal: AbortSignal.timeout(60000) }
+        `${baseUrl}/api/backup/files?itemId=${encodeURIComponent(item.id)}&subPath=${encodeURIComponent(relPath)}&deviceId=${encodeURIComponent(myDeviceId)}`,
+        {
+          headers: { 'x-device-id': myDeviceId },
+          signal: AbortSignal.timeout(60000),
+        }
       );
       if (!listRes.ok) {
         const errText = await listRes.text();
@@ -2696,7 +3335,7 @@ export class SyncManager {
     queue.push(op);
     await this.store.saveSyncQueue(queue);
     await this.emitStatus();
-    if (op.type === 'replace_backup') {
+    if (op.type === 'replace_backup' || op.type === 'upsert_backup_item') {
       void this.syncNow().then(() => this.uploadPendingBackups());
     } else {
       void this.syncNow();
@@ -2714,10 +3353,14 @@ export class SyncManager {
     }
 
     try {
+      const myDeviceId = await this.store.getDeviceId();
       const [bpRes, filesRes, backupRes] = await Promise.all([
         fetch(`${baseUrl}/api/bson/blueprint`, { signal: AbortSignal.timeout(5000) }),
         fetch(`${baseUrl}/api/bson/files`, { signal: AbortSignal.timeout(5000) }),
-        fetch(`${baseUrl}/api/bson/backup`, { signal: AbortSignal.timeout(5000) }),
+        fetch(`${baseUrl}/api/bson/backup?deviceId=${encodeURIComponent(myDeviceId)}`, {
+          headers: { 'x-device-id': myDeviceId },
+          signal: AbortSignal.timeout(10000),
+        }),
       ]);
 
       if (!bpRes.ok || !filesRes.ok) {
@@ -2733,10 +3376,11 @@ export class SyncManager {
       if (backupRes.ok) {
         const bkpBuf = Buffer.from(await backupRes.arrayBuffer());
         const bkpDoc = BSON.deserialize(bkpBuf) as Partial<BackupData>;
-        const backupData: BackupData = {
+        const backupData = normalizeBackupData({
           destinationPath: typeof bkpDoc.destinationPath === 'string' ? bkpDoc.destinationPath : '',
+          destinations: Array.isArray(bkpDoc.destinations) ? bkpDoc.destinations : undefined,
           items: Array.isArray(bkpDoc.items) ? bkpDoc.items : [],
-        };
+        });
         await this.store.saveBackupData(backupData);
         this.onBackupUpdated(backupData);
       }
@@ -2777,29 +3421,39 @@ export class SyncManager {
 
     this.syncing = true;
     try {
+      const myDeviceId = await this.store.getDeviceId();
       const queue = await this.store.loadSyncQueue();
 
       if (queue.length === 0) {
         const pingRes = await fetch(`${baseUrl}/api/ping`, {
-          signal: AbortSignal.timeout(3500),
+          signal: AbortSignal.timeout(8000),
         });
         if (!pingRes.ok) throw new Error('Admin server unreachable');
 
         // Also pull latest backup.bson when idle so Employee sees Admin's green ticks automatically
         if (!this.uploading) {
           try {
-            const bkpRes = await fetch(`${baseUrl}/api/bson/backup`, {
-              signal: AbortSignal.timeout(4000),
-            });
+            const bkpRes = await fetch(
+              `${baseUrl}/api/bson/backup?deviceId=${encodeURIComponent(myDeviceId)}`,
+              {
+                headers: { 'x-device-id': myDeviceId },
+                signal: AbortSignal.timeout(10000),
+              }
+            );
             if (bkpRes.ok) {
               const bkpBuf = Buffer.from(await bkpRes.arrayBuffer());
               const bkpDoc = BSON.deserialize(bkpBuf) as Partial<BackupData>;
-              const backupData: BackupData = {
+              const backupData = normalizeBackupData({
                 destinationPath: typeof bkpDoc.destinationPath === 'string' ? bkpDoc.destinationPath : '',
+                destinations: Array.isArray(bkpDoc.destinations) ? bkpDoc.destinations : undefined,
                 items: Array.isArray(bkpDoc.items) ? bkpDoc.items : [],
-              };
-              await this.store.saveBackupData(backupData);
-              this.onBackupUpdated(backupData);
+              });
+              // Re-check queue & uploading flag so we never overwrite newly added local items
+              const queueNow = await this.store.loadSyncQueue();
+              if (!this.uploading && queueNow.length === 0) {
+                await this.store.saveBackupData(backupData);
+                this.onBackupUpdated(backupData);
+              }
             }
           } catch {
             // ignore backup pull failure on transient timeout
@@ -2813,12 +3467,16 @@ export class SyncManager {
         return { ok: true, syncedCount: 0 };
       }
 
+      const sentIds = new Set(queue.map((op) => op.id));
       const body = BSON.serialize({ ops: queue });
       const res = await fetch(`${baseUrl}/api/sync`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/octet-stream' },
+        headers: {
+          'Content-Type': 'application/octet-stream',
+          'x-device-id': myDeviceId,
+        },
         body: new Uint8Array(body),
-        signal: AbortSignal.timeout(6000),
+        signal: AbortSignal.timeout(15000),
       });
 
       if (!res.ok) {
@@ -2832,13 +3490,17 @@ export class SyncManager {
         backup?: BackupData;
       };
 
-      await this.store.saveSyncQueue([]);
+      // Only remove the ops we actually sent (never wipe ops enqueued mid-flight!)
+      const currentQueue = await this.store.loadSyncQueue();
+      const remainingQueue = currentQueue.filter((op) => !sentIds.has(op.id));
+      await this.store.saveSyncQueue(remainingQueue);
+
       if (decoded.data) {
         await this.store.saveBlueprint(decoded.data.locations);
         await this.store.saveFiles(decoded.data.files);
         this.onDataUpdated(decoded.data);
       }
-      if (decoded.backup) {
+      if (decoded.backup && remainingQueue.length === 0) {
         await this.store.saveBackupData(decoded.backup);
         this.onBackupUpdated(decoded.backup);
       }

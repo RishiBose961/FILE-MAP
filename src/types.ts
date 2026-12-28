@@ -109,11 +109,22 @@ export interface AppSettings {
   runInBackground: boolean;
 }
 
+export interface BackupDestination {
+  id: string;
+  name: string;
+  path: string;
+  assignedTo?: string;
+  assignedIp?: string;
+  isDefault?: boolean;
+}
+
 export interface BackupItem {
   id: string;
   name: string;
   sourcePath: string;
   kind: 'file' | 'folder';
+  destinationId?: string | null;
+  ownerDeviceId?: string;
   backedUp: boolean;
   lastBackedUpAt: string | null;
   backupTargetPath: string | null;
@@ -122,6 +133,7 @@ export interface BackupItem {
 
 export interface BackupData {
   destinationPath: string;
+  destinations?: BackupDestination[];
   items: BackupItem[];
 }
 
@@ -172,6 +184,51 @@ export interface BackupBrowseResult {
   error?: string;
 }
 
+export interface BackupZipRequest {
+  mode: 'all' | 'item' | 'entry';
+  destinationId?: string | null;
+  itemId?: string;
+  subPath?: string;
+}
+
+export interface BackupZipResult {
+  ok: boolean;
+  canceled?: boolean;
+  savedPath?: string;
+  fileCount?: number;
+  error?: string;
+}
+
+export interface BackupReportFileEntry {
+  itemId: string;
+  itemName: string;
+  itemKind: 'file' | 'folder';
+  relativePath: string;
+  fileName: string;
+  sizeBytes: number;
+  modifiedAt: string;
+  monthKey: string; // Local "YYYY-MM"
+  lastBackedUpAt: string | null;
+  source: 'backup' | 'source';
+}
+
+export interface BackupReportFilesResult {
+  ok: boolean;
+  files?: BackupReportFileEntry[];
+  error?: string;
+}
+
+export type BackupPdfGroupMode = 'month' | 'updated';
+export type BackupPdfPeriod = 'all' | 'today' | '7d' | '30d' | 'month';
+
+export interface BackupPdfOptions {
+  groupBy: BackupPdfGroupMode;
+  period: BackupPdfPeriod;
+  selectedMonth?: string; // "YYYY-MM" when period === 'month'
+  itemId?: string | 'all';
+  includeSummaryTable: boolean;
+}
+
 export type SyncOperation =
   | { id: string; timestamp: string; type: 'upsert_file'; file: OfficeFile }
   | { id: string; timestamp: string; type: 'delete_file'; fileId: string }
@@ -179,7 +236,9 @@ export type SyncOperation =
   | { id: string; timestamp: string; type: 'delete_location'; locationId: string }
   | { id: string; timestamp: string; type: 'replace_files'; files: OfficeFile[] }
   | { id: string; timestamp: string; type: 'replace_blueprint'; locations: OfficeLocation[] }
-  | { id: string; timestamp: string; type: 'replace_backup'; backup: BackupData };
+  | { id: string; timestamp: string; type: 'replace_backup'; backup: BackupData }
+  | { id: string; timestamp: string; type: 'upsert_backup_item'; item: BackupItem }
+  | { id: string; timestamp: string; type: 'delete_backup_item'; itemId: string };
 
 export interface ConnectedClient {
   ip: string;
@@ -253,14 +312,29 @@ export interface FileMapApi {
   setSyncConfig: (config: SyncConfig) => Promise<SyncStatus>;
   getAppSettings: () => Promise<AppSettings>;
   setAppSettings: (settings: AppSettings) => Promise<AppSettings>;
+  getDeviceId: () => Promise<string>;
   downloadFromAdmin: () => Promise<{ ok: boolean; error?: string; data?: FileMapData }>;
   syncNow: () => Promise<{ ok: boolean; syncedCount: number; error?: string; data?: FileMapData }>;
   onDataUpdated: (cb: (data: FileMapData) => void) => () => void;
   onSyncStatusChanged: (cb: (status: SyncStatus) => void) => () => void;
   loadBackupData: () => Promise<BackupData>;
   selectBackupDestination: () => Promise<BackupData>;
-  addBackupFiles: () => Promise<BackupData>;
-  addBackupFolders: () => Promise<BackupData>;
+  addBackupDestination: (meta: {
+    name: string;
+    assignedTo?: string;
+    assignedIp?: string;
+    isDefault?: boolean;
+  }) => Promise<{ data: BackupData; canceled?: boolean; added?: BackupDestination }>;
+  updateBackupDestination: (dest: BackupDestination) => Promise<BackupData>;
+  changeBackupDestinationPath: (destId: string) => Promise<BackupData>;
+  removeBackupDestination: (destId: string) => Promise<BackupData>;
+  setDefaultBackupDestination: (destId: string) => Promise<BackupData>;
+  assignBackupItemDestination: (
+    itemId: string,
+    destinationId: string | null
+  ) => Promise<BackupData>;
+  addBackupFiles: (destinationId?: string | null) => Promise<BackupData>;
+  addBackupFolders: (destinationId?: string | null) => Promise<BackupData>;
   removeBackupItem: (id: string) => Promise<BackupData>;
   runBackupItem: (id: string) => Promise<{ data: BackupData; ok: boolean; error?: string }>;
   runBackupAll: () => Promise<{ data: BackupData; successCount: number; failCount: number }>;
@@ -271,7 +345,10 @@ export interface FileMapApi {
     relativePath: string,
     kind: 'file' | 'folder'
   ) => Promise<{ ok: boolean; canceled?: boolean; savedPath?: string; error?: string }>;
-  openBackupDestination: () => Promise<void>;
+  downloadBackupZip: (req: BackupZipRequest) => Promise<BackupZipResult>;
+  openBackupDestination: (destId?: string) => Promise<void>;
+  getBackupReportFiles: () => Promise<BackupReportFilesResult>;
+  exportBackupPdf: (options: BackupPdfOptions) => Promise<PdfExportResult>;
   onBackupUpdated: (cb: (backup: BackupData) => void) => () => void;
   onBackupProgress: (cb: (progress: BackupProgress | null) => void) => () => void;
 }

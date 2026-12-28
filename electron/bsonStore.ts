@@ -2,6 +2,7 @@ import { BSON } from 'bson';
 import fs from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
+import { getNormalizedDestinations, normalizeBackupData } from '../src/utils/backupDestHelper';
 import type {
   AppSettings,
   BackupData,
@@ -108,6 +109,11 @@ export class BsonStore {
   private readonly syncConfigPath: string;
   private readonly appSettingsPath: string;
   private readonly backupPath: string;
+  private readonly deviceIdPath: string;
+  private cachedDeviceId: string | null = null;
+  private writeCounter = 0;
+  private backupMutex: Promise<unknown> = Promise.resolve();
+  private syncMutex: Promise<unknown> = Promise.resolve();
 
   constructor(dataDir: string) {
     this.dataDir = dataDir;
@@ -118,6 +124,61 @@ export class BsonStore {
     this.syncConfigPath = path.join(dataDir, 'sync-config.bson');
     this.appSettingsPath = path.join(dataDir, 'app-settings.bson');
     this.backupPath = path.join(dataDir, 'backup.bson');
+    this.deviceIdPath = path.join(dataDir, 'device-id.txt');
+  }
+
+  async getDeviceId(): Promise<string> {
+    if (this.cachedDeviceId) return this.cachedDeviceId;
+    try {
+      if (existsSync(this.deviceIdPath)) {
+        const existing = (await fs.readFile(this.deviceIdPath, 'utf8')).trim();
+        if (existing) {
+          this.cachedDeviceId = existing;
+          return existing;
+        }
+      }
+    } catch {
+      // ignore read errors and generate a new id
+    }
+    const generated = `dev_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+    try {
+      await fs.mkdir(this.dataDir, { recursive: true });
+      await fs.writeFile(this.deviceIdPath, generated, 'utf8');
+    } catch {
+      // ignore write failure
+    }
+    this.cachedDeviceId = generated;
+    return generated;
+  }
+
+  private runWithBackupLock<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.backupMutex.then(fn, fn);
+    this.backupMutex = run.then(
+      () => undefined,
+      () => undefined
+    );
+    return run;
+  }
+
+  private runWithSyncLock<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.syncMutex.then(fn, fn);
+    this.syncMutex = run.then(
+      () => undefined,
+      () => undefined
+    );
+    return run;
+  }
+
+  async mutateBackupData(updater: (current: BackupData) => BackupData): Promise<BackupData> {
+    return this.runWithBackupLock(async () => {
+      const current = await this.loadBackupDataUnlocked();
+      const next = normalizeBackupData(updater(current));
+      await this.writeAtomicBson(
+        this.backupPath,
+        next as unknown as Record<string, unknown>
+      );
+      return next;
+    });
   }
 
   getFolderPath(): string {
@@ -165,9 +226,28 @@ export class BsonStore {
   private async writeAtomicBson(filePath: string, payload: Record<string, unknown>): Promise<void> {
     await fs.mkdir(path.dirname(filePath), { recursive: true });
     const serialized = BSON.serialize(payload);
-    const tempPath = `${filePath}.tmp`;
+    this.writeCounter += 1;
+    // Unique temp filename per write prevents multi-request .tmp collisions
+    const tempPath = `${filePath}.${process.pid}.${this.writeCounter}.tmp`;
     await fs.writeFile(tempPath, serialized);
-    await fs.rename(tempPath, filePath);
+    let attempt = 0;
+    for (;;) {
+      try {
+        await fs.rename(tempPath, filePath);
+        return;
+      } catch (err) {
+        attempt += 1;
+        const code =
+          err && typeof err === 'object' && 'code' in err
+            ? String((err as { code?: unknown }).code)
+            : '';
+        if (attempt >= 4 || (code !== 'EPERM' && code !== 'EBUSY' && code !== 'EACCES')) {
+          await fs.unlink(tempPath).catch(() => {});
+          throw err;
+        }
+        await new Promise((r) => setTimeout(r, 50 * attempt));
+      }
+    }
   }
 
   private async migrateLegacyIfNeeded(): Promise<void> {
@@ -367,28 +447,36 @@ export class BsonStore {
     );
   }
 
-  async loadBackupData(): Promise<BackupData> {
+  private async loadBackupDataUnlocked(): Promise<BackupData> {
     if (!existsSync(this.backupPath)) {
-      return { destinationPath: '', items: [] };
+      return { destinationPath: '', destinations: [], items: [] };
     }
     try {
       const buf = await fs.readFile(this.backupPath);
-      if (buf.byteLength === 0) return { destinationPath: '', items: [] };
+      if (buf.byteLength === 0) return { destinationPath: '', destinations: [], items: [] };
       const doc = BSON.deserialize(buf) as Partial<BackupData>;
-      return {
+      return normalizeBackupData({
         destinationPath: typeof doc.destinationPath === 'string' ? doc.destinationPath : '',
+        destinations: Array.isArray(doc.destinations) ? doc.destinations : undefined,
         items: Array.isArray(doc.items) ? doc.items : [],
-      };
+      });
     } catch {
-      return { destinationPath: '', items: [] };
+      return { destinationPath: '', destinations: [], items: [] };
     }
   }
 
+  async loadBackupData(): Promise<BackupData> {
+    return this.runWithBackupLock(() => this.loadBackupDataUnlocked());
+  }
+
   async saveBackupData(backup: BackupData): Promise<void> {
-    await this.writeAtomicBson(
-      this.backupPath,
-      backup as unknown as Record<string, unknown>
-    );
+    await this.runWithBackupLock(async () => {
+      const normalized = normalizeBackupData(backup);
+      await this.writeAtomicBson(
+        this.backupPath,
+        normalized as unknown as Record<string, unknown>
+      );
+    });
   }
 
   async loadSyncQueue(): Promise<SyncOperation[]> {
@@ -408,65 +496,109 @@ export class BsonStore {
   }
 
   async applySyncOperations(ops: SyncOperation[]): Promise<FileMapData> {
-    const current = await this.load();
-    let locations = [...current.locations];
-    let files = [...current.files];
-    let bpChanged = false;
-    let filesChanged = false;
+    return this.runWithSyncLock(async () => {
+      const current = await this.load();
+      let locations = [...current.locations];
+      let files = [...current.files];
+      let bpChanged = false;
+      let filesChanged = false;
 
-    for (const op of ops) {
-      if (op.type === 'upsert_file') {
-        const normalized = normalizeFile(op.file);
-        const idx = files.findIndex((f) => f.id === normalized.id);
-        if (idx >= 0) files[idx] = normalized;
-        else files.unshift(normalized);
-        filesChanged = true;
-      } else if (op.type === 'delete_file') {
-        files = files.filter((f) => f.id !== op.fileId);
-        filesChanged = true;
-      } else if (op.type === 'replace_files') {
-        files = op.files.map(normalizeFile).filter((f) => f.id);
-        filesChanged = true;
-      } else if (op.type === 'upsert_location') {
-        const normalized = normalizeLocation(op.location);
-        const idx = locations.findIndex((l) => l.id === normalized.id);
-        if (idx >= 0) locations[idx] = normalized;
-        else locations.push(normalized);
-        bpChanged = true;
-      } else if (op.type === 'delete_location') {
-        locations = locations.filter((l) => l.id !== op.locationId);
-        bpChanged = true;
-      } else if (op.type === 'replace_blueprint') {
-        locations = op.locations.map(normalizeLocation).filter((l) => l.id);
-        bpChanged = true;
-      } else if (op.type === 'replace_backup' && op.backup) {
-        const existingBackup = await this.loadBackupData();
-        // Preserve Admin's destination path and any already-completed backedUp state
-        const destinationPath = existingBackup.destinationPath || op.backup.destinationPath || '';
-        const existingById = new Map(existingBackup.items.map((i) => [i.id, i]));
-        const incomingItems = Array.isArray(op.backup.items) ? op.backup.items : [];
-        const mergedItems = incomingItems.map((item) => {
-          const prev = existingById.get(item.id);
-          if (prev && prev.backedUp && !item.backedUp) {
-            return prev;
-          }
-          return item;
-        });
-        await this.saveBackupData({
-          destinationPath,
-          items: mergedItems,
-        });
+      for (const op of ops) {
+        if (op.type === 'upsert_file') {
+          const normalized = normalizeFile(op.file);
+          const idx = files.findIndex((f) => f.id === normalized.id);
+          if (idx >= 0) files[idx] = normalized;
+          else files.unshift(normalized);
+          filesChanged = true;
+        } else if (op.type === 'delete_file') {
+          files = files.filter((f) => f.id !== op.fileId);
+          filesChanged = true;
+        } else if (op.type === 'replace_files') {
+          files = op.files.map(normalizeFile).filter((f) => f.id);
+          filesChanged = true;
+        } else if (op.type === 'upsert_location') {
+          const normalized = normalizeLocation(op.location);
+          const idx = locations.findIndex((l) => l.id === normalized.id);
+          if (idx >= 0) locations[idx] = normalized;
+          else locations.push(normalized);
+          bpChanged = true;
+        } else if (op.type === 'delete_location') {
+          locations = locations.filter((l) => l.id !== op.locationId);
+          bpChanged = true;
+        } else if (op.type === 'replace_blueprint') {
+          locations = op.locations.map(normalizeLocation).filter((l) => l.id);
+          bpChanged = true;
+        } else if (op.type === 'upsert_backup_item' && op.item?.id) {
+          await this.mutateBackupData((existingBackup) => {
+            const destinations = getNormalizedDestinations(existingBackup);
+            const validDestIds = new Set(destinations.map((d) => d.id));
+            const idx = existingBackup.items.findIndex((i) => i.id === op.item.id);
+            const prev = idx >= 0 ? existingBackup.items[idx] : undefined;
+            const safeDestId =
+              op.item.destinationId && validDestIds.has(op.item.destinationId)
+                ? op.item.destinationId
+                : prev?.destinationId && validDestIds.has(prev.destinationId)
+                ? prev.destinationId
+                : null;
+            const merged =
+              prev && prev.backedUp && !op.item.backedUp
+                ? { ...prev, destinationId: safeDestId }
+                : { ...op.item, destinationId: safeDestId };
+            const items = [...existingBackup.items];
+            if (idx >= 0) items[idx] = merged;
+            else items.push(merged);
+            return { ...existingBackup, destinations, items };
+          });
+        } else if (op.type === 'delete_backup_item' && op.itemId) {
+          await this.mutateBackupData((existingBackup) => ({
+            ...existingBackup,
+            items: existingBackup.items.filter((i) => i.id !== op.itemId),
+          }));
+        } else if (op.type === 'replace_backup' && op.backup) {
+          // Union-merge by item id so two Employees syncing at the same time NEVER wipe each other's items
+          await this.mutateBackupData((existingBackup) => {
+            const destinations = getNormalizedDestinations(existingBackup);
+            const validDestIds = new Set(destinations.map((d) => d.id));
+            const destinationPath =
+              destinations.find((d) => d.isDefault)?.path ||
+              existingBackup.destinationPath ||
+              op.backup.destinationPath ||
+              '';
+            const mergedById = new Map(existingBackup.items.map((i) => [i.id, i]));
+            const incomingItems = Array.isArray(op.backup.items) ? op.backup.items : [];
+            for (const item of incomingItems) {
+              if (!item?.id) continue;
+              const prev = mergedById.get(item.id);
+              const safeDestId =
+                item.destinationId && validDestIds.has(item.destinationId)
+                  ? item.destinationId
+                  : prev?.destinationId && validDestIds.has(prev.destinationId)
+                  ? prev.destinationId
+                  : null;
+              if (prev && prev.backedUp && !item.backedUp) {
+                mergedById.set(item.id, { ...prev, destinationId: safeDestId });
+              } else {
+                mergedById.set(item.id, { ...item, destinationId: safeDestId });
+              }
+            }
+            return {
+              destinationPath,
+              destinations,
+              items: Array.from(mergedById.values()),
+            };
+          });
+        }
       }
-    }
 
-    if (bpChanged) await this.saveBlueprint(locations);
-    if (filesChanged) await this.saveFiles(files);
+      if (bpChanged) await this.saveBlueprint(locations);
+      if (filesChanged) await this.saveFiles(files);
 
-    return {
-      version: CURRENT_VERSION,
-      updatedAt: new Date().toISOString(),
-      locations,
-      files,
-    };
+      return {
+        version: CURRENT_VERSION,
+        updatedAt: new Date().toISOString(),
+        locations,
+        files,
+      };
+    });
   }
 }

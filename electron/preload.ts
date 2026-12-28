@@ -2,7 +2,10 @@ import { ipcRenderer, contextBridge } from 'electron'
 import type {
   AppSettings,
   BackupData,
+  BackupDestination,
+  BackupPdfOptions,
   BackupProgress,
+  BackupZipRequest,
   FileMapApi,
   FileMapData,
   OfficeFile,
@@ -37,6 +40,7 @@ const fileMapApi: FileMapApi = {
   getAppSettings: () => ipcRenderer.invoke('filemap:get-app-settings'),
   setAppSettings: (settings: AppSettings) =>
     ipcRenderer.invoke('filemap:set-app-settings', settings),
+  getDeviceId: () => ipcRenderer.invoke('filemap:get-device-id'),
   downloadFromAdmin: () => ipcRenderer.invoke('filemap:download-from-admin'),
   syncNow: () => ipcRenderer.invoke('filemap:sync-now'),
   onDataUpdated: (cb: (data: FileMapData) => void) => {
@@ -52,8 +56,26 @@ const fileMapApi: FileMapApi = {
   },
   loadBackupData: () => ipcRenderer.invoke('filemap:backup-load'),
   selectBackupDestination: () => ipcRenderer.invoke('filemap:backup-select-dest'),
-  addBackupFiles: () => ipcRenderer.invoke('filemap:backup-add-files'),
-  addBackupFolders: () => ipcRenderer.invoke('filemap:backup-add-folders'),
+  addBackupDestination: (meta: {
+    name: string
+    assignedTo?: string
+    assignedIp?: string
+    isDefault?: boolean
+  }) => ipcRenderer.invoke('filemap:backup-add-dest', meta),
+  updateBackupDestination: (dest: BackupDestination) =>
+    ipcRenderer.invoke('filemap:backup-update-dest', dest),
+  changeBackupDestinationPath: (destId: string) =>
+    ipcRenderer.invoke('filemap:backup-change-dest-path', destId),
+  removeBackupDestination: (destId: string) =>
+    ipcRenderer.invoke('filemap:backup-remove-dest', destId),
+  setDefaultBackupDestination: (destId: string) =>
+    ipcRenderer.invoke('filemap:backup-set-default-dest', destId),
+  assignBackupItemDestination: (itemId: string, destinationId: string | null) =>
+    ipcRenderer.invoke('filemap:backup-assign-item-dest', itemId, destinationId),
+  addBackupFiles: (destinationId?: string | null) =>
+    ipcRenderer.invoke('filemap:backup-add-files', destinationId),
+  addBackupFolders: (destinationId?: string | null) =>
+    ipcRenderer.invoke('filemap:backup-add-folders', destinationId),
   removeBackupItem: (id: string) => ipcRenderer.invoke('filemap:backup-remove-item', id),
   runBackupItem: (id: string) => ipcRenderer.invoke('filemap:backup-run-item', id),
   runBackupAll: () => ipcRenderer.invoke('filemap:backup-run-all'),
@@ -63,7 +85,13 @@ const fileMapApi: FileMapApi = {
     ipcRenderer.invoke('filemap:backup-browse', id, subPath),
   downloadBackupEntry: (id: string, relativePath: string, kind: 'file' | 'folder') =>
     ipcRenderer.invoke('filemap:backup-download-entry', id, relativePath, kind),
-  openBackupDestination: () => ipcRenderer.invoke('filemap:backup-open-dest'),
+  downloadBackupZip: (req: BackupZipRequest) =>
+    ipcRenderer.invoke('filemap:backup-download-zip', req),
+  openBackupDestination: (destId?: string) =>
+    ipcRenderer.invoke('filemap:backup-open-dest', destId),
+  getBackupReportFiles: () => ipcRenderer.invoke('filemap:backup-report-files'),
+  exportBackupPdf: (options: BackupPdfOptions) =>
+    ipcRenderer.invoke('filemap:backup-export-pdf', options),
   onBackupUpdated: (cb: (backup: BackupData) => void) => {
     const listener = (_event: Electron.IpcRendererEvent, backup: BackupData) =>
       cb(backup)

@@ -3,6 +3,9 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import type {
+  BackupData,
+  BackupPdfOptions,
+  BackupReportFileEntry,
   OfficeFile,
   OfficeLocation,
   PdfExportOptions,
@@ -10,6 +13,8 @@ import type {
   PdfLabelPerPage,
   PdfLabelsOptions,
 } from '../src/types';
+import { buildBackupReportPlan } from '../src/utils/backupPdfHelper';
+import { formatBytes } from '../src/utils/fileMapHelpers';
 import {
   buildPdfDirectoryPlan,
   LOCATION_TYPE_LABEL,
@@ -1145,6 +1150,423 @@ export async function generateLabelsPdf(
 
     await fs.writeFile(outputPath, pdfBuffer);
     return { labelCount: options.labels.length };
+  } finally {
+    if (printWin && !printWin.isDestroyed()) {
+      printWin.destroy();
+    }
+    await fs.unlink(tmpHtmlPath).catch(() => {});
+  }
+}
+
+function formatDateTimeShort(iso: string | null): string {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '—';
+  return d.toLocaleString(undefined, {
+    day: '2-digit',
+    month: 'short',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+}
+
+function renderBackupFilesTable(files: BackupReportFileEntry[]): string {
+  if (files.length === 0) {
+    return `<div class="empty-note">No files found for this selection.</div>`;
+  }
+  const rows = files
+    .map((f, idx) => {
+      const subDir = f.relativePath.includes('/')
+        ? f.relativePath.slice(0, f.relativePath.lastIndexOf('/'))
+        : '';
+      return `
+        <tr>
+          <td class="col-num">${idx + 1}</td>
+          <td class="col-title">
+            <div class="file-title">${escapeHtml(f.fileName)}</div>
+            ${subDir ? `<div class="file-sub">${escapeHtml(subDir)}</div>` : ''}
+          </td>
+          <td class="col-item">${escapeHtml(f.itemName)}</td>
+          <td class="col-size">${escapeHtml(formatBytes(f.sizeBytes))}</td>
+          <td class="col-date">${escapeHtml(formatDateTimeShort(f.modifiedAt))}</td>
+        </tr>`;
+    })
+    .join('');
+
+  return `
+    <table>
+      <thead>
+        <tr>
+          <th class="col-num">#</th>
+          <th class="col-title">File Name</th>
+          <th class="col-item">Backup Item</th>
+          <th class="col-size">Size</th>
+          <th class="col-date">Last Updated</th>
+        </tr>
+      </thead>
+      <tbody>${rows}</tbody>
+    </table>`;
+}
+
+export function buildBackupReportPdfHtml(
+  backup: BackupData,
+  reportFiles: BackupReportFileEntry[],
+  options: BackupPdfOptions
+): string {
+  const selectedItemName =
+    options.itemId && options.itemId !== 'all'
+      ? backup.items.find((i) => i.id === options.itemId)?.name
+      : undefined;
+  const plan = buildBackupReportPlan(reportFiles, options, selectedItemName);
+  const printedDate = new Date().toLocaleDateString(undefined, {
+    year: 'numeric',
+    month: 'short',
+    day: 'numeric',
+  });
+
+  const relevantItems =
+    options.itemId && options.itemId !== 'all'
+      ? backup.items.filter((i) => i.id === options.itemId)
+      : backup.items;
+
+  const summaryTableHtml =
+    options.includeSummaryTable && relevantItems.length > 0
+      ? `
+        <div class="section-block">
+          <div class="section-banner section-banner-muted">
+            <span>BACKUP ITEMS SUMMARY</span>
+            <span class="banner-count">${relevantItems.length} ${relevantItems.length === 1 ? 'ITEM' : 'ITEMS'}</span>
+          </div>
+          <table>
+            <thead>
+              <tr>
+                <th class="col-num">#</th>
+                <th class="col-title">File / Folder</th>
+                <th class="col-kind">Type</th>
+                <th class="col-status">Status</th>
+                <th class="col-date">Last Backup</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${relevantItems
+                .map((item, idx) => {
+                  const statusBadge = item.backedUp
+                    ? `<span class="stamp stamp-ok">BACKED UP</span>`
+                    : item.lastError
+                    ? `<span class="stamp stamp-fail">FAILED</span>`
+                    : `<span class="stamp stamp-pend">PENDING</span>`;
+                  return `
+                    <tr>
+                      <td class="col-num">${idx + 1}</td>
+                      <td class="col-title">
+                        <div class="file-title">${escapeHtml(item.name)}</div>
+                        ${item.lastError ? `<div class="file-sub">${escapeHtml(item.lastError)}</div>` : ''}
+                      </td>
+                      <td class="col-kind">${escapeHtml(item.kind === 'folder' ? 'Folder' : 'File')}</td>
+                      <td class="col-status">${statusBadge}</td>
+                      <td class="col-date">${escapeHtml(formatDateTimeShort(item.lastBackedUpAt))}</td>
+                    </tr>`;
+                })
+                .join('')}
+            </tbody>
+          </table>
+        </div>`
+      : '';
+
+  let bodyContent = '';
+  if (plan.totalFiles === 0) {
+    bodyContent = `<div class="empty-page">No backup files match the selected month / filter.</div>`;
+  } else if (options.groupBy === 'month') {
+    bodyContent = plan.monthGroups
+      .map(
+        (grp) => `
+          <div class="section-block">
+            <div class="section-banner">
+              <span>${escapeHtml(grp.label.toUpperCase())}</span>
+              <span class="banner-count">${grp.files.length} ${grp.files.length === 1 ? 'FILE' : 'FILES'} • ${escapeHtml(formatBytes(grp.totalBytes))}</span>
+            </div>
+            ${renderBackupFilesTable(grp.files)}
+          </div>`
+      )
+      .join('');
+  } else {
+    bodyContent = `
+      <div class="section-block">
+        <div class="section-banner">
+          <span>FILES BY LAST UPDATED</span>
+          <span class="banner-count">${plan.totalFiles} ${plan.totalFiles === 1 ? 'FILE' : 'FILES'} • ${escapeHtml(formatBytes(plan.totalBytes))}</span>
+        </div>
+        ${renderBackupFilesTable(plan.filteredFiles)}
+      </div>`;
+  }
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>${escapeHtml(plan.title)}</title>
+  <style>
+    @page {
+      size: A4;
+      margin: 10mm 10mm 14mm 10mm;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Arial, sans-serif;
+      color: #0f172a;
+      background: #ffffff;
+      font-size: 9pt;
+      line-height: 1.3;
+    }
+    .report-placard {
+      border: 2pt solid #0f172a;
+      border-radius: 6px;
+      margin-bottom: 12px;
+      overflow: hidden;
+      break-inside: avoid;
+      page-break-inside: avoid;
+    }
+    .placard-main {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 14px;
+      padding: 12px 14px;
+    }
+    .placard-eyebrow {
+      font-size: 7.5pt;
+      font-weight: 800;
+      letter-spacing: 0.08em;
+      color: #334155;
+      text-transform: uppercase;
+      margin-bottom: 3px;
+    }
+    .placard-main h1 {
+      margin: 0;
+      font-size: 17pt;
+      font-weight: 900;
+      color: #0f172a;
+      letter-spacing: -0.02em;
+    }
+    .placard-sub {
+      margin-top: 3px;
+      font-size: 8.5pt;
+      color: #334155;
+    }
+    .count-box {
+      border: 1.5pt solid #0f172a;
+      border-radius: 6px;
+      padding: 6px 14px;
+      text-align: center;
+      background: #f8fafc;
+      flex-shrink: 0;
+      min-width: 72px;
+    }
+    .count-num {
+      font-size: 17pt;
+      font-weight: 900;
+      line-height: 1;
+    }
+    .count-lbl {
+      font-size: 6.8pt;
+      font-weight: 800;
+      letter-spacing: 0.08em;
+      color: #334155;
+      margin-top: 2px;
+    }
+    .placard-meta {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 18px;
+      border-top: 1pt solid #0f172a;
+      background: #f1f5f9;
+      padding: 5px 14px;
+      font-size: 8pt;
+      color: #1e293b;
+    }
+    .section-block {
+      margin-bottom: 12px;
+      border: 1pt solid #64748b;
+      border-radius: 4px;
+      overflow: hidden;
+    }
+    .section-banner {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      background: #0f172a;
+      color: #ffffff;
+      padding: 6px 10px;
+      font-size: 9.5pt;
+      font-weight: 800;
+      letter-spacing: 0.04em;
+      break-after: avoid;
+      page-break-after: avoid;
+    }
+    .section-banner-muted {
+      background: #334155;
+    }
+    .banner-count {
+      font-size: 7.5pt;
+      font-weight: 800;
+      border: 0.8pt solid #ffffff;
+      border-radius: 4px;
+      padding: 1px 7px;
+      white-space: nowrap;
+    }
+    table {
+      width: 100%;
+      border-collapse: collapse;
+    }
+    thead { display: table-header-group; }
+    tr {
+      break-inside: avoid;
+      page-break-inside: avoid;
+    }
+    th {
+      text-align: left;
+      font-size: 7.5pt;
+      font-weight: 800;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: #0f172a;
+      background: #f1f5f9;
+      border-bottom: 1.2pt solid #334155;
+      border-right: 0.6pt solid #94a3b8;
+      padding: 4.5px 7px;
+    }
+    th:last-child { border-right: none; }
+    td {
+      font-size: 8.5pt;
+      padding: 4.5px 7px;
+      border-bottom: 0.6pt solid #94a3b8;
+      border-right: 0.6pt solid #cbd5e1;
+      vertical-align: middle;
+    }
+    td:last-child { border-right: none; }
+    tbody tr:last-child td { border-bottom: none; }
+    .col-num { width: 32px; text-align: center; font-weight: 700; color: #334155; }
+    .col-title { width: auto; word-break: break-word; }
+    .col-item { width: 120px; color: #1e293b; font-weight: 600; word-break: break-word; }
+    .col-size { width: 68px; text-align: right; white-space: nowrap; font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 8pt; }
+    .col-date { width: 122px; white-space: nowrap; font-size: 8pt; color: #334155; }
+    .col-kind { width: 62px; text-align: center; font-size: 8pt; }
+    .col-status { width: 82px; text-align: center; }
+    .file-title { font-weight: 700; color: #0f172a; }
+    .file-sub { font-size: 7.3pt; color: #475569; margin-top: 1px; }
+    .stamp {
+      display: inline-block;
+      font-size: 6.8pt;
+      font-weight: 800;
+      letter-spacing: 0.05em;
+      padding: 1px 6px;
+      border-radius: 3px;
+      border: 1pt solid #0f172a;
+      white-space: nowrap;
+    }
+    .stamp-ok { color: #065f46; border-color: #065f46; background: #ecfdf5; }
+    .stamp-fail { color: #991b1b; border-color: #991b1b; background: #fef2f2; }
+    .stamp-pend { color: #475569; border-color: #64748b; background: #f1f5f9; }
+    .empty-note { padding: 10px 12px; font-style: italic; color: #475569; }
+    .empty-page {
+      text-align: center;
+      color: #475569;
+      border: 1pt dashed #64748b;
+      border-radius: 6px;
+      padding: 32px 16px;
+    }
+  </style>
+</head>
+<body>
+  <div class="report-placard">
+    <div class="placard-main">
+      <div>
+        <div class="placard-eyebrow">FILEMAP  •  BACKUP FILES REPORT</div>
+        <h1>${escapeHtml(plan.title)}</h1>
+        <div class="placard-sub">${escapeHtml(plan.subtitle)}</div>
+      </div>
+      <div class="count-box">
+        <div class="count-num">${plan.totalFiles}</div>
+        <div class="count-lbl">${plan.totalFiles === 1 ? 'FILE' : 'FILES'}</div>
+      </div>
+    </div>
+    <div class="placard-meta">
+      <span>Total Size: <strong>${escapeHtml(formatBytes(plan.totalBytes))}</strong></span>
+      <span>Months: <strong>${plan.monthCount}</strong></span>
+      <span>Printed: <strong>${escapeHtml(printedDate)}</strong></span>
+    </div>
+  </div>
+
+  ${summaryTableHtml}
+  ${bodyContent}
+</body>
+</html>`;
+}
+
+export async function generateBackupReportPdf(
+  backup: BackupData,
+  reportFiles: BackupReportFileEntry[],
+  options: BackupPdfOptions,
+  outputPath: string
+): Promise<{ fileCount: number }> {
+  const selectedItemName =
+    options.itemId && options.itemId !== 'all'
+      ? backup.items.find((i) => i.id === options.itemId)?.name
+      : undefined;
+  const plan = buildBackupReportPlan(reportFiles, options, selectedItemName);
+  const html = buildBackupReportPdfHtml(backup, reportFiles, options);
+
+  const tmpDir = app.getPath('temp') || os.tmpdir();
+  const tmpHtmlPath = path.join(
+    tmpDir,
+    `filemap-backup-pdf-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}.html`
+  );
+
+  let printWin: BrowserWindow | null = null;
+  try {
+    await fs.writeFile(tmpHtmlPath, html, 'utf8');
+
+    printWin = new BrowserWindow({
+      show: false,
+      width: 1024,
+      height: 768,
+      webPreferences: {
+        sandbox: true,
+        contextIsolation: true,
+        javascript: false,
+        partition: 'filemap-pdf-temp',
+      },
+    });
+
+    await printWin.loadFile(tmpHtmlPath);
+
+    const footerLeft = escapeHtml(plan.title);
+    const printedDate = escapeHtml(
+      new Date().toLocaleDateString(undefined, {
+        year: 'numeric',
+        month: 'short',
+        day: 'numeric',
+      })
+    );
+    const pdfBuffer = await printWin.webContents.printToPDF({
+      printBackground: true,
+      pageSize: 'A4',
+      displayHeaderFooter: true,
+      headerTemplate: '<div></div>',
+      footerTemplate: `
+        <div style="width:100%;font-size:7.5px;color:#334155;padding:0 10mm;display:flex;justify-content:space-between;align-items:center;border-top:0.5px solid #cbd5e1;padding-top:3px;font-family:-apple-system,Segoe UI,Arial,sans-serif;">
+          <span><strong>${footerLeft}</strong></span>
+          <span>Printed ${printedDate}</span>
+          <span>Page <strong><span class="pageNumber"></span></strong> of <strong><span class="totalPages"></span></strong></span>
+        </div>`,
+    });
+
+    await fs.writeFile(outputPath, pdfBuffer);
+    return { fileCount: plan.totalFiles };
   } finally {
     if (printWin && !printWin.isDestroyed()) {
       printWin.destroy();

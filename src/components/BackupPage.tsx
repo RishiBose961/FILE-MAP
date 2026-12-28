@@ -6,6 +6,9 @@ import {
   ChevronRight,
   Clock,
   Download,
+  Edit2,
+  FileArchive,
+  FileDown,
   FileText,
   Folder,
   FolderOpen,
@@ -13,20 +16,36 @@ import {
   Plus,
   RefreshCw,
   Search,
+  Star,
   Trash2,
 } from 'lucide-react';
 import type {
   BackupData,
+  BackupDestination,
   BackupFolderEntry,
   BackupItem,
   BackupProgress,
   SyncRole,
 } from '../types';
+import {
+  findDestinationForLocalIps,
+  getNormalizedDestinations,
+} from '@/utils/backupDestHelper';
 import { formatBytes } from '@/utils/fileMapHelpers';
+import { BackupPdfModal } from './BackupPdfModal';
+import { PaginationBar } from './PaginationBar';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Card } from '@/components/ui/card';
 import { Input } from '@/components/ui/input';
+import { Switch } from '@/components/ui/switch';
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+} from '@/components/ui/dialog';
 import {
   Table,
   TableBody,
@@ -137,11 +156,31 @@ export function BackupPage({ role, onNotify }: BackupPageProps) {
   const isEmployee = role === 'employee';
   const [backup, setBackup] = useState<BackupData>({
     destinationPath: '',
+    destinations: [],
     items: [],
   });
   const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState<string | 'all' | null>(null);
   const [progress, setProgress] = useState<BackupProgress | null>(null);
+  const [pdfModalOpen, setPdfModalOpen] = useState(false);
+
+  // Multiple backup locations state
+  const [myDeviceId, setMyDeviceId] = useState<string>('');
+  const [localIps, setLocalIps] = useState<string[]>([]);
+  const [selectedDestFilter, setSelectedDestFilter] = useState<string>('all');
+  const [itemsPage, setItemsPage] = useState<number>(1);
+  const [itemsPageSize, setItemsPageSize] = useState<number>(10);
+  const [browsePage, setBrowsePage] = useState<number>(1);
+  const [browsePageSize, setBrowsePageSize] = useState<number>(25);
+  const [newItemDestId, setNewItemDestId] = useState<string>('');
+  const [destModal, setDestModal] = useState<{
+    open: boolean;
+    editing?: BackupDestination | null;
+  }>({ open: false });
+  const [destName, setDestName] = useState('');
+  const [destAssignedTo, setDestAssignedTo] = useState('');
+  const [destAssignedIp, setDestAssignedIp] = useState('');
+  const [destIsDefault, setDestIsDefault] = useState(false);
 
   // Folder browser state
   const [browsingItemId, setBrowsingItemId] = useState<string | null>(null);
@@ -164,6 +203,18 @@ export function BackupPage({ role, onNotify }: BackupPageProps) {
       .finally(() => {
         if (mounted) setLoading(false);
       });
+    window.fileMapApi
+      .getSyncStatus()
+      .then((s) => {
+        if (mounted) setLocalIps(s.localIps ?? []);
+      })
+      .catch(() => {});
+    window.fileMapApi
+      .getDeviceId()
+      .then((id) => {
+        if (mounted) setMyDeviceId(id);
+      })
+      .catch(() => {});
     const unsub = window.fileMapApi.onBackupUpdated((updated) => {
       if (mounted) setBackup(updated);
     });
@@ -309,18 +360,119 @@ export function BackupPage({ role, onNotify }: BackupPageProps) {
     }
   };
 
-  const handleSelectDest = async () => {
-    const next = await window.fileMapApi.selectBackupDestination();
-    setBackup(next);
-    if (next.destinationPath) {
-      onNotify(`Backup location set to ${next.destinationPath}`);
+  const destinations = useMemo(() => getNormalizedDestinations(backup), [backup]);
+  const defaultDest = useMemo(
+    () => destinations.find((d) => d.isDefault) ?? destinations[0] ?? null,
+    [destinations]
+  );
+  const ipMatchedDest = useMemo(
+    () => (isEmployee ? findDestinationForLocalIps(backup, localIps) : null),
+    [backup, isEmployee, localIps]
+  );
+  const hasAnyDestination = destinations.length > 0 || Boolean(backup.destinationPath);
+
+  useEffect(() => {
+    if (destinations.length === 0) {
+      setNewItemDestId('');
+      if (selectedDestFilter !== 'all') setSelectedDestFilter('all');
+      return;
     }
+    if (selectedDestFilter !== 'all' && !destinations.some((d) => d.id === selectedDestFilter)) {
+      setSelectedDestFilter('all');
+    }
+    if (!newItemDestId || !destinations.some((d) => d.id === newItemDestId)) {
+      setNewItemDestId(ipMatchedDest?.id ?? defaultDest?.id ?? destinations[0].id);
+    }
+  }, [destinations, defaultDest, ipMatchedDest, newItemDestId, selectedDestFilter]);
+
+  const effectiveTargetDestId =
+    selectedDestFilter !== 'all'
+      ? selectedDestFilter
+      : newItemDestId || ipMatchedDest?.id || defaultDest?.id || null;
+
+  const openAddDestModal = () => {
+    setDestName('');
+    setDestAssignedTo('');
+    setDestAssignedIp('');
+    setDestIsDefault(destinations.length === 0);
+    setDestModal({ open: true, editing: null });
+  };
+
+  const openEditDestModal = (dest: BackupDestination) => {
+    setDestName(dest.name);
+    setDestAssignedTo(dest.assignedTo ?? '');
+    setDestAssignedIp(dest.assignedIp ?? '');
+    setDestIsDefault(Boolean(dest.isDefault));
+    setDestModal({ open: true, editing: dest });
+  };
+
+  const handleSaveDestModal = async () => {
+    if (!destName.trim()) {
+      onNotify('Please enter a name for this backup location');
+      return;
+    }
+    if (destModal.editing) {
+      const next = await window.fileMapApi.updateBackupDestination({
+        ...destModal.editing,
+        name: destName.trim(),
+        assignedTo: destAssignedTo.trim() || undefined,
+        assignedIp: destAssignedIp.trim() || undefined,
+        isDefault: destIsDefault,
+      });
+      setBackup(next);
+      setDestModal({ open: false });
+      onNotify(`Updated location "${destName.trim()}"`);
+      return;
+    }
+    const res = await window.fileMapApi.addBackupDestination({
+      name: destName.trim(),
+      assignedTo: destAssignedTo.trim() || undefined,
+      assignedIp: destAssignedIp.trim() || undefined,
+      isDefault: destIsDefault,
+    });
+    if (res.canceled) return;
+    setBackup(res.data);
+    if (res.added) {
+      setNewItemDestId(res.added.id);
+      onNotify(`Added backup location "${res.added.name}"`);
+    }
+    setDestModal({ open: false });
+  };
+
+  const handleChangeDestPath = async (dest: BackupDestination) => {
+    const next = await window.fileMapApi.changeBackupDestinationPath(dest.id);
+    setBackup(next);
+    onNotify(`Updated folder path for "${dest.name}"`);
+  };
+
+  const handleSetDefaultDest = async (dest: BackupDestination) => {
+    const next = await window.fileMapApi.setDefaultBackupDestination(dest.id);
+    setBackup(next);
+    onNotify(`"${dest.name}" is now the default backup location`);
+  };
+
+  const handleRemoveDest = async (dest: BackupDestination) => {
+    const next = await window.fileMapApi.removeBackupDestination(dest.id);
+    setBackup(next);
+    onNotify(`Removed location "${dest.name}"`);
+  };
+
+  const handleAssignItemDest = async (itemId: string, destinationId: string) => {
+    const next = await window.fileMapApi.assignBackupItemDestination(
+      itemId,
+      destinationId || null
+    );
+    setBackup(next);
+    const chosen = destinations.find((d) => d.id === destinationId);
+    onNotify(
+      chosen ? `Assigned to "${chosen.name}"` : 'Reset to default backup location'
+    );
   };
 
   const handleAddFiles = async () => {
     setBusyId('all');
     try {
-      const next = await window.fileMapApi.addBackupFiles();
+      const next = await window.fileMapApi.addBackupFiles(effectiveTargetDestId);
       setBackup(next);
     } finally {
       setBusyId(null);
@@ -330,7 +482,7 @@ export function BackupPage({ role, onNotify }: BackupPageProps) {
   const handleAddFolders = async () => {
     setBusyId('all');
     try {
-      const next = await window.fileMapApi.addBackupFolders();
+      const next = await window.fileMapApi.addBackupFolders(effectiveTargetDestId);
       setBackup(next);
     } finally {
       setBusyId(null);
@@ -344,8 +496,8 @@ export function BackupPage({ role, onNotify }: BackupPageProps) {
   };
 
   const handleRunItem = async (id: string, name: string) => {
-    if (!isEmployee && !backup.destinationPath) {
-      onNotify('Please select a backup location first');
+    if (!isEmployee && !hasAnyDestination) {
+      onNotify('Please add a backup location first');
       return;
     }
     setBusyId(id);
@@ -363,8 +515,8 @@ export function BackupPage({ role, onNotify }: BackupPageProps) {
   };
 
   const handleRunAll = async () => {
-    if (!backup.destinationPath) {
-      onNotify('Please select a backup location first');
+    if (!hasAnyDestination) {
+      onNotify('Please add a backup location first');
       return;
     }
     if (backup.items.length === 0) return;
@@ -397,6 +549,73 @@ export function BackupPage({ role, onNotify }: BackupPageProps) {
     }
   };
 
+  const handleDownloadAllZip = async () => {
+    setBusyId('all');
+    try {
+      const res = await window.fileMapApi.downloadBackupZip({
+        mode: 'all',
+        destinationId: selectedDestFilter !== 'all' ? selectedDestFilter : undefined,
+      });
+      if (res.canceled) return;
+      if (res.ok) {
+        onNotify(
+          `Saved ZIP (${res.fileCount ?? 0} files) to ${res.savedPath}`
+        );
+      } else {
+        onNotify(res.error ?? 'Failed to create ZIP archive');
+      }
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleDownloadItemZip = async (item: BackupItem) => {
+    setBusyId(item.id);
+    try {
+      const res = await window.fileMapApi.downloadBackupZip({
+        mode: 'item',
+        itemId: item.id,
+      });
+      if (res.canceled) return;
+      if (res.ok) {
+        onNotify(
+          `Saved "${item.name}.zip" (${res.fileCount ?? 0} files) to ${res.savedPath}`
+        );
+      } else {
+        onNotify(res.error ?? `Failed to zip "${item.name}"`);
+      }
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleDownloadFolderZip = async (entrySubPath?: string, labelName?: string) => {
+    if (!browsingItem) return;
+    setDownloadingEntryPath(entrySubPath ? `zip:${entrySubPath}` : '__zip_current__');
+    try {
+      const res = entrySubPath
+        ? await window.fileMapApi.downloadBackupZip({
+            mode: 'entry',
+            itemId: browsingItem.id,
+            subPath: entrySubPath,
+          })
+        : await window.fileMapApi.downloadBackupZip({
+            mode: 'item',
+            itemId: browsingItem.id,
+          });
+      if (res.canceled) return;
+      if (res.ok) {
+        onNotify(
+          `Saved "${labelName ?? browsingItem.name}.zip" (${res.fileCount ?? 0} files) to ${res.savedPath}`
+        );
+      } else {
+        onNotify(res.error ?? 'Failed to create ZIP archive');
+      }
+    } finally {
+      setDownloadingEntryPath(null);
+    }
+  };
+
   const subPathParts = useMemo(
     () => subPath.split('/').filter(Boolean),
     [subPath]
@@ -422,8 +641,71 @@ export function BackupPage({ role, onNotify }: BackupPageProps) {
     return { folders, files, totalBytes };
   }, [entries]);
 
-  const backedUpCount = backup.items.filter((i) => i.backedUp).length;
-  const pendingCount = backup.items.length - backedUpCount;
+  const visibleBackupItems = useMemo(() => {
+    if (!isEmployee) return backup.items;
+    if (!myDeviceId) return backup.items;
+    return backup.items.filter((item) => {
+      if (item.ownerDeviceId) return item.ownerDeviceId === myDeviceId;
+      // Legacy item with no ownerDeviceId: only visible if its location is IP-assigned to this employee
+      if (ipMatchedDest) {
+        return (item.destinationId || defaultDest?.id || '') === ipMatchedDest.id;
+      }
+      return false;
+    });
+  }, [backup.items, isEmployee, myDeviceId, ipMatchedDest, defaultDest]);
+
+  const filteredBackupItems = useMemo(() => {
+    if (selectedDestFilter === 'all') return visibleBackupItems;
+    return visibleBackupItems.filter((item) => {
+      const effId = item.destinationId || defaultDest?.id || '';
+      return effId === selectedDestFilter;
+    });
+  }, [visibleBackupItems, selectedDestFilter, defaultDest]);
+
+  const pagedBackupItems = useMemo(() => {
+    const totalPages = Math.max(1, Math.ceil(filteredBackupItems.length / itemsPageSize));
+    const safePage = Math.min(Math.max(1, itemsPage), totalPages);
+    const start = (safePage - 1) * itemsPageSize;
+    return filteredBackupItems.slice(start, start + itemsPageSize);
+  }, [filteredBackupItems, itemsPage, itemsPageSize]);
+
+  useEffect(() => {
+    setItemsPage(1);
+  }, [selectedDestFilter]);
+
+  useEffect(() => {
+    const totalPages = Math.max(1, Math.ceil(filteredBackupItems.length / itemsPageSize));
+    if (itemsPage > totalPages) setItemsPage(totalPages);
+  }, [filteredBackupItems.length, itemsPage, itemsPageSize]);
+
+  const pagedEntries = useMemo(() => {
+    const totalPages = Math.max(1, Math.ceil(filteredEntries.length / browsePageSize));
+    const safePage = Math.min(Math.max(1, browsePage), totalPages);
+    const start = (safePage - 1) * browsePageSize;
+    return filteredEntries.slice(start, start + browsePageSize);
+  }, [filteredEntries, browsePage, browsePageSize]);
+
+  useEffect(() => {
+    setBrowsePage(1);
+  }, [browsingItemId, subPath, browseSearch]);
+
+  useEffect(() => {
+    const totalPages = Math.max(1, Math.ceil(filteredEntries.length / browsePageSize));
+    if (browsePage > totalPages) setBrowsePage(totalPages);
+  }, [filteredEntries.length, browsePage, browsePageSize]);
+
+  const itemCountByDest = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const item of visibleBackupItems) {
+      const effId = item.destinationId || defaultDest?.id || '';
+      if (!effId) continue;
+      counts.set(effId, (counts.get(effId) ?? 0) + 1);
+    }
+    return counts;
+  }, [visibleBackupItems, defaultDest]);
+
+  const backedUpCount = visibleBackupItems.filter((i) => i.backedUp).length;
+  const pendingCount = visibleBackupItems.length - backedUpCount;
 
   if (loading) {
     return (
@@ -445,6 +727,32 @@ export function BackupPage({ role, onNotify }: BackupPageProps) {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={busyId !== null || filteredBackupItems.length === 0}
+            onClick={() => void handleDownloadAllZip()}
+            title={
+              selectedDestFilter !== 'all'
+                ? 'Download all backups in this location as one ZIP file'
+                : 'Convert & download all backups as one ZIP file'
+            }
+          >
+            <FileArchive size={14} className="text-amber-600" />
+            {selectedDestFilter !== 'all' ? 'Download Location ZIP' : 'Download All ZIP'}
+          </Button>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={visibleBackupItems.length === 0}
+            onClick={() => setPdfModalOpen(true)}
+            title="Export month-wise or recently updated backup files as PDF"
+          >
+            <FileDown size={14} className="text-primary" />
+            Export PDF
+          </Button>
           <Button type="button" variant="outline" size="sm" onClick={handleAddFiles}>
             <Plus size={14} />
             Add Files
@@ -457,7 +765,7 @@ export function BackupPage({ role, onNotify }: BackupPageProps) {
             <Button
               type="button"
               size="sm"
-              disabled={busyId !== null || backup.items.length === 0 || !backup.destinationPath}
+              disabled={busyId !== null || visibleBackupItems.length === 0 || !hasAnyDestination}
               onClick={handleRunAll}
             >
               <HardDriveUpload size={14} />
@@ -467,7 +775,7 @@ export function BackupPage({ role, onNotify }: BackupPageProps) {
             <Button
               type="button"
               size="sm"
-              disabled={busyId !== null || backup.items.length === 0}
+              disabled={busyId !== null || visibleBackupItems.length === 0}
               onClick={async () => {
                 setBusyId('all');
                 try {
@@ -759,6 +1067,22 @@ export function BackupPage({ role, onNotify }: BackupPageProps) {
                 <Download size={12} />
                 Download Folder
               </Button>
+              <Button
+                type="button"
+                size="xs"
+                variant="outline"
+                disabled={downloadingEntryPath !== null || busyId !== null}
+                onClick={() =>
+                  void handleDownloadFolderZip(
+                    subPath || undefined,
+                    subPathParts[subPathParts.length - 1] ?? browsingItem.name
+                  )
+                }
+                title={subPath ? 'Download this subfolder as ZIP' : 'Download whole folder as ZIP'}
+              >
+                <FileArchive size={12} className="text-amber-600" />
+                Download ZIP
+              </Button>
             </div>
           </div>
 
@@ -838,7 +1162,7 @@ export function BackupPage({ role, onNotify }: BackupPageProps) {
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {filteredEntries.map((entry) => {
+                {pagedEntries.map((entry) => {
                   const isFolder = entry.kind === 'folder';
                   const isDownloading = downloadingEntryPath === entry.relativePath;
                   return (
@@ -916,6 +1240,21 @@ export function BackupPage({ role, onNotify }: BackupPageProps) {
                             <Download size={12} />
                             {isDownloading ? 'Saving...' : 'Download'}
                           </Button>
+                          {isFolder && (
+                            <Button
+                              type="button"
+                              size="xs"
+                              variant="outline"
+                              disabled={downloadingEntryPath !== null || busyId !== null}
+                              onClick={() =>
+                                void handleDownloadFolderZip(entry.relativePath, entry.name)
+                              }
+                              title="Download this subfolder as a ZIP file"
+                            >
+                              <FileArchive size={12} className="text-amber-600" />
+                              ZIP
+                            </Button>
+                          )}
                         </div>
                       </TableCell>
                     </TableRow>
@@ -924,80 +1263,243 @@ export function BackupPage({ role, onNotify }: BackupPageProps) {
               </TableBody>
             </Table>
           )}
+          {!browseLoading && !browseError && filteredEntries.length > 0 && (
+            <div className="border-t border-border bg-white px-4 pb-3">
+              <PaginationBar
+                totalItems={filteredEntries.length}
+                page={browsePage}
+                pageSize={browsePageSize}
+                onPageChange={setBrowsePage}
+                onPageSizeChange={setBrowsePageSize}
+              />
+            </div>
+          )}
         </Card>
       ) : (
         <>
-          {/* Backup Destination Card (Admin / Local only) */}
+          {/* Backup Destinations Card (Multiple Locations for Admin / Local, Selector for Employee) */}
           {isEmployee ? (
             <Card className="mb-5 border-sky-200 bg-sky-50/70 p-4">
-              <div className="text-xs font-bold text-sky-900">
-                Employee Mode — Backup Location Managed by Admin
+              <div className="flex flex-wrap items-center justify-between gap-4">
+                <div className="min-w-0 flex-1">
+                  <div className="flex flex-wrap items-center gap-2 text-xs font-bold text-sky-900">
+                    <span>Employee Mode — Backup Location Managed by Admin</span>
+                    {ipMatchedDest && (
+                      <Badge variant="success" className="text-[10px]">
+                        Assigned to your PC
+                      </Badge>
+                    )}
+                  </div>
+                  <p className="mt-1 text-xs text-sky-800">
+                    Choose which Admin backup location to store newly added files or
+                    folders in. Actual disk paths are managed safely by Admin.
+                  </p>
+                </div>
+
+                {destinations.length > 0 && (
+                  <div className="flex shrink-0 flex-col gap-1">
+                    <span className="text-[10px] font-semibold uppercase tracking-wider text-sky-900/70">
+                      Save New Backups To
+                    </span>
+                    <select
+                      value={effectiveTargetDestId ?? ''}
+                      onChange={(e) => setNewItemDestId(e.target.value)}
+                      className="h-9 min-w-50 rounded-lg border border-sky-300 bg-white px-2.5 text-xs font-semibold text-foreground outline-none focus:ring-2 focus:ring-sky-400/40"
+                    >
+                      {destinations.map((d) => (
+                        <option key={d.id} value={d.id}>
+                          {d.name}
+                          {d.assignedTo ? ` (${d.assignedTo})` : ''}
+                          {d.isDefault ? ' • Default' : ''}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
               </div>
-              <p className="mt-1 text-xs text-sky-800">
-                You don&apos;t need to set a backup path here. Just add your files or folders
-                and they will sync to the Admin PC automatically when online. Only Admin
-                chooses the backup folder and runs the backup.
-              </p>
             </Card>
           ) : (
-            <Card className="mb-5 flex flex-wrap items-center justify-between gap-4 border-slate-300 bg-slate-50/70 p-4">
-              <div className="min-w-0 flex-1">
-                <div className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
-                  Backup Location
+            <Card className="mb-5 border-slate-300 bg-slate-50/70 p-4">
+              <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <div className="text-xs font-bold uppercase tracking-wider text-slate-700">
+                    Backup Locations ({destinations.length})
+                  </div>
+                  <p className="text-[11px] text-muted-foreground">
+                    Create separate folders for each employee or department. Assign an
+                    Employee IP to auto-route their backups automatically.
+                  </p>
                 </div>
-                {backup.destinationPath ? (
-                  <div
-                    className="mt-1 truncate text-sm font-semibold text-foreground"
-                    title={backup.destinationPath}
-                  >
-                    {backup.destinationPath}
-                  </div>
-                ) : (
-                  <div className="mt-1 text-sm font-medium text-amber-700">
-                    No backup location selected yet — click &ldquo;Select Location&rdquo; to
-                    choose a folder or drive.
-                  </div>
-                )}
-              </div>
-
-              <div className="flex items-center gap-2">
-                {backup.destinationPath && (
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="outline"
-                    onClick={() => window.fileMapApi.openBackupDestination()}
-                  >
-                    <FolderOpen size={14} />
-                    Open Folder
-                  </Button>
-                )}
-                <Button type="button" size="sm" variant="outline" onClick={handleSelectDest}>
-                  <Folder size={14} />
-                  {backup.destinationPath ? 'Change Location' : 'Select Location'}
+                <Button type="button" size="sm" onClick={openAddDestModal}>
+                  <Plus size={14} />
+                  Add Backup Location
                 </Button>
               </div>
+
+              {destinations.length === 0 ? (
+                <div className="rounded-lg border border-dashed border-amber-300 bg-amber-50/60 px-4 py-3 text-xs font-medium text-amber-800">
+                  No backup location added yet — click <strong>Add Backup Location</strong>{' '}
+                  to choose a folder or drive.
+                </div>
+              ) : (
+                <div className="space-y-2">
+                  {destinations.map((dest) => {
+                    const count = itemCountByDest.get(dest.id) ?? 0;
+                    return (
+                      <div
+                        key={dest.id}
+                        className={cn(
+                          'flex flex-wrap items-center justify-between gap-3 rounded-xl border bg-white px-3.5 py-2.5',
+                          dest.isDefault ? 'border-primary/40 ring-1 ring-primary/10' : 'border-slate-200'
+                        )}
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <Folder size={15} className="shrink-0 text-amber-600" />
+                            <span className="text-sm font-bold text-foreground">
+                              {dest.name}
+                            </span>
+                            {dest.isDefault && (
+                              <Badge variant="success" className="text-[10px]">
+                                Default
+                              </Badge>
+                            )}
+                            {dest.assignedTo && (
+                              <Badge variant="secondary" className="text-[10px]">
+                                {dest.assignedTo}
+                              </Badge>
+                            )}
+                            {dest.assignedIp && (
+                              <Badge variant="secondary" className="font-mono text-[10px]">
+                                IP: {dest.assignedIp}
+                              </Badge>
+                            )}
+                            <span className="text-[11px] text-muted-foreground">
+                              • {count} {count === 1 ? 'item' : 'items'}
+                            </span>
+                          </div>
+                          <div
+                            className="mt-0.5 truncate text-xs text-muted-foreground"
+                            title={dest.path}
+                          >
+                            {dest.path}
+                          </div>
+                        </div>
+
+                        <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+                          <Button
+                            type="button"
+                            size="xs"
+                            variant="outline"
+                            onClick={() => window.fileMapApi.openBackupDestination(dest.id)}
+                            title="Open folder"
+                          >
+                            <FolderOpen size={12} />
+                            Open
+                          </Button>
+                          <Button
+                            type="button"
+                            size="xs"
+                            variant="outline"
+                            onClick={() => handleChangeDestPath(dest)}
+                            title="Change folder path"
+                          >
+                            <Folder size={12} />
+                            Folder
+                          </Button>
+                          <Button
+                            type="button"
+                            size="xs"
+                            variant="outline"
+                            onClick={() => openEditDestModal(dest)}
+                            title="Edit name or assigned employee"
+                          >
+                            <Edit2 size={12} />
+                            Edit
+                          </Button>
+                          {!dest.isDefault && (
+                            <Button
+                              type="button"
+                              size="xs"
+                              variant="outline"
+                              onClick={() => handleSetDefaultDest(dest)}
+                              title="Make default backup location"
+                            >
+                              <Star size={12} />
+                              Default
+                            </Button>
+                          )}
+                          <Button
+                            type="button"
+                            size="xs"
+                            variant="ghost"
+                            onClick={() => handleRemoveDest(dest)}
+                            title="Remove this backup location"
+                            className="text-slate-400 hover:bg-red-50 hover:text-destructive"
+                          >
+                            <Trash2 size={12} />
+                          </Button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
             </Card>
           )}
 
-          {/* Summary Pills */}
-          {backup.items.length > 0 && (
-            <div className="mb-4 flex flex-wrap items-center gap-2">
-              <Badge variant="success" className="gap-1.5 px-3 py-1">
-                <CheckCircle2 size={13} />
-                {backedUpCount} Backed Up
-              </Badge>
-              {pendingCount > 0 && (
-                <Badge variant="warning" className="gap-1.5 px-3 py-1">
-                  <Clock size={13} />
-                  {pendingCount} Pending
+          {/* Summary & Location Filter Pills */}
+          {visibleBackupItems.length > 0 && (
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <Badge variant="success" className="gap-1.5 px-3 py-1">
+                  <CheckCircle2 size={13} />
+                  {backedUpCount} Backed Up
                 </Badge>
+                {pendingCount > 0 && (
+                  <Badge variant="warning" className="gap-1.5 px-3 py-1">
+                    <Clock size={13} />
+                    {pendingCount} Pending
+                  </Badge>
+                )}
+              </div>
+
+              {destinations.length > 1 && (
+                <div className="inline-flex flex-wrap gap-1 rounded-lg bg-slate-200/80 p-1">
+                  <button
+                    type="button"
+                    onClick={() => setSelectedDestFilter('all')}
+                    className={cn(
+                      'cursor-pointer rounded-md px-2.5 py-1 text-xs font-medium transition-colors',
+                      selectedDestFilter === 'all'
+                        ? 'bg-card font-semibold text-foreground shadow-xs'
+                        : 'text-slate-600 hover:text-foreground'
+                    )}
+                  >
+                    All Locations ({visibleBackupItems.length})
+                  </button>
+                  {destinations.map((d) => (
+                    <button
+                      key={d.id}
+                      type="button"
+                      onClick={() => setSelectedDestFilter(d.id)}
+                      className={cn(
+                        'cursor-pointer rounded-md px-2.5 py-1 text-xs font-medium transition-colors',
+                        selectedDestFilter === d.id
+                          ? 'bg-card font-semibold text-foreground shadow-xs'
+                          : 'text-slate-600 hover:text-foreground'
+                      )}
+                    >
+                      {d.name} ({itemCountByDest.get(d.id) ?? 0})
+                    </button>
+                  ))}
+                </div>
               )}
             </div>
           )}
 
           {/* Backup Items Table */}
-          {backup.items.length === 0 ? (
+          {visibleBackupItems.length === 0 ? (
             <Card className="mx-auto mt-6 flex max-w-lg flex-col items-center gap-3 border-dashed border-slate-300 p-10 text-center">
               <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-primary/10 text-primary">
                 <HardDriveUpload size={24} />
@@ -1025,13 +1527,14 @@ export function BackupPage({ role, onNotify }: BackupPageProps) {
                   <TableRow>
                     <TableHead>File / Folder</TableHead>
                     <TableHead>Type</TableHead>
+                    <TableHead>Save Location</TableHead>
                     <TableHead>Source Path</TableHead>
                     <TableHead>Status & Last Backup</TableHead>
                     <TableHead className="text-right">Actions</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
-                  {backup.items.map((item) => {
+                  {pagedBackupItems.map((item) => {
                     const isFolder = item.kind === 'folder';
                     const isBusy = busyId === item.id || busyId === 'all';
                     const isActiveProgress = progress?.itemId === item.id;
@@ -1123,6 +1626,28 @@ export function BackupPage({ role, onNotify }: BackupPageProps) {
                           </Badge>
                         </TableCell>
 
+                        <TableCell className="whitespace-nowrap">
+                          {destinations.length > 0 ? (
+                            <select
+                              value={item.destinationId || defaultDest?.id || ''}
+                              onChange={(e) =>
+                                void handleAssignItemDest(item.id, e.target.value)
+                              }
+                              className="h-7 max-w-41.25 rounded-md border border-input bg-card px-2 text-xs font-medium text-foreground outline-none focus:ring-2 focus:ring-ring/40"
+                              title="Choose which backup location this item saves into"
+                            >
+                              {destinations.map((d) => (
+                                <option key={d.id} value={d.id}>
+                                  {d.name}
+                                  {d.assignedTo ? ` (${d.assignedTo})` : ''}
+                                </option>
+                              ))}
+                            </select>
+                          ) : (
+                            <span className="text-xs text-muted-foreground">—</span>
+                          )}
+                        </TableCell>
+
                         <TableCell className="max-w-xs">
                           <div
                             className="truncate text-xs text-muted-foreground"
@@ -1144,7 +1669,7 @@ export function BackupPage({ role, onNotify }: BackupPageProps) {
                               </span>
                             </div>
                           ) : item.lastError ? (
-                            <div className="flex max-w-[230px] flex-col gap-0.5" title={item.lastError}>
+                            <div className="flex max-w-57.5 flex-col gap-0.5" title={item.lastError}>
                               <span className="inline-flex items-center gap-1 text-xs font-medium text-destructive">
                                 <AlertCircle size={13} />
                                 Failed
@@ -1191,7 +1716,18 @@ export function BackupPage({ role, onNotify }: BackupPageProps) {
                               type="button"
                               size="xs"
                               variant="outline"
-                              disabled={isBusy || (!isEmployee && !backup.destinationPath)}
+                              disabled={isBusy || (!hasRemoteCopy && isEmployee)}
+                              onClick={() => void handleDownloadItemZip(item)}
+                              title="Convert & download this backup item as a ZIP file"
+                            >
+                              <FileArchive size={12} className="text-amber-600" />
+                              ZIP
+                            </Button>
+                            <Button
+                              type="button"
+                              size="xs"
+                              variant="outline"
+                              disabled={isBusy || (!isEmployee && !hasAnyDestination)}
                               onClick={() => handleRunItem(item.id, item.name)}
                               title={isEmployee ? 'Sync changes to Admin now' : 'Backup this item'}
                             >
@@ -1221,7 +1757,100 @@ export function BackupPage({ role, onNotify }: BackupPageProps) {
               </Table>
             </Card>
           )}
+          {visibleBackupItems.length > 0 && filteredBackupItems.length > 0 && (
+            <PaginationBar
+              totalItems={filteredBackupItems.length}
+              page={itemsPage}
+              pageSize={itemsPageSize}
+              onPageChange={setItemsPage}
+              onPageSizeChange={setItemsPageSize}
+            />
+          )}
         </>
+      )}
+
+      {pdfModalOpen && (
+        <BackupPdfModal
+          backup={{ ...backup, items: visibleBackupItems }}
+          isEmployee={isEmployee}
+          onNotify={onNotify}
+          onClose={() => setPdfModalOpen(false)}
+        />
+      )}
+
+      {destModal.open && (
+        <Dialog open onOpenChange={(open) => !open && setDestModal({ open: false })}>
+          <DialogContent className="max-w-md" onClose={() => setDestModal({ open: false })}>
+            <DialogHeader>
+              <DialogTitle>
+                {destModal.editing ? 'Edit Backup Location' : 'Add Backup Location'}
+              </DialogTitle>
+              <DialogDescription>
+                Give this backup folder a clear name and optionally assign it to an
+                employee or their PC IP address so their backups auto-store here.
+              </DialogDescription>
+            </DialogHeader>
+
+            <div className="space-y-3">
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-foreground">
+                  Location Name *
+                </label>
+                <Input
+                  value={destName}
+                  onChange={(e) => setDestName(e.target.value)}
+                  placeholder="e.g. Accounts Backup, Rahul PC, HR Drive"
+                  autoFocus
+                />
+              </div>
+
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-foreground">
+                  Employee / Department Label (optional)
+                </label>
+                <Input
+                  value={destAssignedTo}
+                  onChange={(e) => setDestAssignedTo(e.target.value)}
+                  placeholder="e.g. Rahul, Priya, Accounts Team"
+                />
+              </div>
+
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-foreground">
+                  Employee PC IP Address (optional — auto-routes uploads)
+                </label>
+                <Input
+                  value={destAssignedIp}
+                  onChange={(e) => setDestAssignedIp(e.target.value)}
+                  placeholder="e.g. 192.168.1.25"
+                  className="font-mono"
+                />
+              </div>
+
+              <div className="flex items-center justify-between rounded-lg border border-border bg-slate-50 px-3 py-2 text-xs">
+                <span className="font-medium text-foreground">
+                  Set as default backup location
+                </span>
+                <Switch checked={destIsDefault} onCheckedChange={setDestIsDefault} />
+              </div>
+
+              <div className="flex justify-end gap-2 border-t border-border pt-3">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => setDestModal({ open: false })}
+                >
+                  Cancel
+                </Button>
+                <Button type="button" size="sm" onClick={() => void handleSaveDestModal()}>
+                  <Folder size={14} />
+                  {destModal.editing ? 'Save Changes' : 'Choose Folder & Save'}
+                </Button>
+              </div>
+            </div>
+          </DialogContent>
+        </Dialog>
       )}
     </section>
   );
