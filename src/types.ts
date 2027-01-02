@@ -125,6 +125,9 @@ export interface BackupItem {
   kind: 'file' | 'folder';
   destinationId?: string | null;
   ownerDeviceId?: string;
+  ownerIp?: string;
+  lastAttemptAt?: string | null;
+  retryRequestedAt?: string | null;
   backedUp: boolean;
   lastBackedUpAt: string | null;
   backupTargetPath: string | null;
@@ -338,6 +341,17 @@ export interface FileMapApi {
   removeBackupItem: (id: string) => Promise<BackupData>;
   runBackupItem: (id: string) => Promise<{ data: BackupData; ok: boolean; error?: string }>;
   runBackupAll: () => Promise<{ data: BackupData; successCount: number; failCount: number }>;
+  restartBackupItem: (id: string) => Promise<{
+    data: BackupData;
+    ok: boolean;
+    remoteQueued?: boolean;
+    error?: string;
+  }>;
+  restartAllPendingBackups: () => Promise<{
+    data: BackupData;
+    startedCount: number;
+    remoteQueuedCount: number;
+  }>;
   downloadBackupItem: (id: string) => Promise<{ ok: boolean; canceled?: boolean; savedPath?: string; error?: string }>;
   browseBackupFolder: (id: string, subPath?: string) => Promise<BackupBrowseResult>;
   downloadBackupEntry: (

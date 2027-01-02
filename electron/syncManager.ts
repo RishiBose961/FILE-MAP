@@ -1122,7 +1122,45 @@ export class SyncManager {
   private readonly watchers = new Map<string, FSWatcher>();
   private readonly watchTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly uploadCooldownUntil = new Map<string, number>();
+  private readonly pendingRetryByItemId = new Map<
+    string,
+    { itemId: string; ownerDeviceId?: string; ownerIp?: string; requestedAt: string }
+  >();
   private lastStatusEmitAt = 0;
+
+  requestRemoteRetry(item: BackupItem): void {
+    this.pendingRetryByItemId.set(item.id, {
+      itemId: item.id,
+      ownerDeviceId: item.ownerDeviceId,
+      ownerIp: item.ownerIp,
+      requestedAt: new Date().toISOString(),
+    });
+  }
+
+  clearRemoteRetry(itemId: string): void {
+    this.pendingRetryByItemId.delete(itemId);
+  }
+
+  private consumePendingRetriesForClient(
+    deviceId: string | null,
+    clientIp: string
+  ): string[] {
+    if (this.pendingRetryByItemId.size === 0) return [];
+    const matched: string[] = [];
+    for (const [id, req] of this.pendingRetryByItemId.entries()) {
+      const deviceMatch = Boolean(deviceId && req.ownerDeviceId && req.ownerDeviceId === deviceId);
+      const ipMatch = Boolean(
+        !req.ownerDeviceId && clientIp && req.ownerIp && req.ownerIp === clientIp
+      );
+      if (deviceMatch || ipMatch || (!req.ownerDeviceId && !req.ownerIp)) {
+        matched.push(id);
+      }
+    }
+    for (const id of matched) {
+      this.pendingRetryByItemId.delete(id);
+    }
+    return matched;
+  }
   private emitStatusTimer: ReturnType<typeof setTimeout> | null = null;
   private progressClearTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -1328,6 +1366,9 @@ export class SyncManager {
       try {
         if (req.method === 'GET' && url === '/api/ping') {
           this.recordClient(req, 'Ping');
+          const deviceId = getReqDeviceId(req);
+          const clientIp = getReqClientIp(req);
+          const retryItemIds = this.consumePendingRetriesForClient(deviceId, clientIp);
           void this.emitStatus();
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(
@@ -1335,6 +1376,7 @@ export class SyncManager {
               ok: true,
               role: 'admin',
               timestamp: new Date().toISOString(),
+              retryItemIds,
             })
           );
           return;
@@ -1803,6 +1845,9 @@ export class SyncManager {
             partial?: boolean;
           };
           const now = new Date().toISOString();
+          if (body.itemId) {
+            this.clearRemoteRetry(body.itemId);
+          }
           const next = await this.store.mutateBackupData((backup) => {
             const items = backup.items.map((item) => {
               if (item.id !== body.itemId) return item;
@@ -1815,6 +1860,9 @@ export class SyncManager {
                 ...item,
                 destinationId: dest?.id ?? item.destinationId ?? null,
                 ownerDeviceId: item.ownerDeviceId || deviceId || undefined,
+                ownerIp: clientIp || item.ownerIp,
+                lastAttemptAt: now,
+                retryRequestedAt: null,
                 backedUp: body.partial ? false : true,
                 lastBackedUpAt: now,
                 backupTargetPath: dest?.path
@@ -1859,7 +1907,11 @@ export class SyncManager {
                 if (op.type === 'upsert_backup_item' && op.item) {
                   return {
                     ...op,
-                    item: { ...op.item, ownerDeviceId: op.item.ownerDeviceId || deviceId },
+                    item: {
+                      ...op.item,
+                      ownerDeviceId: op.item.ownerDeviceId || deviceId,
+                      ownerIp: clientIp || op.item.ownerIp,
+                    },
                   };
                 }
                 if (op.type === 'replace_backup' && op.backup) {
@@ -1870,6 +1922,7 @@ export class SyncManager {
                       items: (op.backup.items ?? []).map((it) => ({
                         ...it,
                         ownerDeviceId: it.ownerDeviceId || deviceId,
+                        ownerIp: clientIp || it.ownerIp,
                       })),
                     },
                   };
@@ -2496,6 +2549,9 @@ export class SyncManager {
       return { data: localBackup, ok: false, error: 'Upload already in progress.' };
     }
 
+    // Manual restart always bypasses the 30s cooldown
+    this.uploadCooldownUntil.delete(itemId);
+
     this.uploading = true;
     try {
       const res = await this.uploadSingleItem(item, baseUrl);
@@ -2520,11 +2576,16 @@ export class SyncManager {
     }
   }
 
-  async uploadPendingBackups(): Promise<void> {
+  async uploadPendingBackups(forceItemIds?: string[]): Promise<void> {
     if (this.config.role !== 'employee') return;
     if (this.uploading) return;
     const baseUrl = buildBaseUrl(this.config.adminIp, this.config.port);
     if (!baseUrl) return;
+
+    const forceSet = new Set(forceItemIds ?? []);
+    for (const id of forceSet) {
+      this.uploadCooldownUntil.delete(id);
+    }
 
     const myDeviceId = await this.store.getDeviceId();
     const localBackup = await this.store.loadBackupData();
@@ -2532,10 +2593,10 @@ export class SyncManager {
     // Only auto-upload items owned by this PC (prevents Employee B from hijacking Employee A's items!)
     const pendingItems = localBackup.items.filter(
       (item: BackupItem) =>
-        !item.backedUp &&
+        (forceSet.has(item.id) || !item.backedUp) &&
         (!item.ownerDeviceId || item.ownerDeviceId === myDeviceId) &&
         existsSync(item.sourcePath) &&
-        (this.uploadCooldownUntil.get(item.id) ?? 0) <= now
+        (forceSet.has(item.id) || (this.uploadCooldownUntil.get(item.id) ?? 0) <= now)
     );
     if (pendingItems.length === 0) return;
 
@@ -2558,6 +2619,30 @@ export class SyncManager {
       this.uploading = false;
       this.scheduleClearProgress(1200);
     }
+  }
+
+  async retryAllPendingBackups(): Promise<{
+    data: BackupData;
+    startedCount: number;
+    remoteQueuedCount: number;
+  }> {
+    this.uploadCooldownUntil.clear();
+    const myDeviceId = await this.store.getDeviceId();
+    const localBackup = await this.store.loadBackupData();
+    const candidates = localBackup.items.filter(
+      (item) =>
+        !item.backedUp &&
+        (!item.ownerDeviceId || item.ownerDeviceId === myDeviceId) &&
+        existsSync(item.sourcePath)
+    );
+    if (candidates.length > 0 && !this.uploading) {
+      void this.uploadPendingBackups(candidates.map((c) => c.id));
+    }
+    return {
+      data: localBackup,
+      startedCount: candidates.length,
+      remoteQueuedCount: 0,
+    };
   }
 
   async downloadBackupItemFromAdmin(
@@ -3425,10 +3510,23 @@ export class SyncManager {
       const queue = await this.store.loadSyncQueue();
 
       if (queue.length === 0) {
-        const pingRes = await fetch(`${baseUrl}/api/ping`, {
-          signal: AbortSignal.timeout(8000),
-        });
+        const pingRes = await fetch(
+          `${baseUrl}/api/ping?deviceId=${encodeURIComponent(myDeviceId)}`,
+          {
+            headers: { 'x-device-id': myDeviceId },
+            signal: AbortSignal.timeout(8000),
+          }
+        );
         if (!pingRes.ok) throw new Error('Admin server unreachable');
+        let retryItemIds: string[] = [];
+        try {
+          const pingJson = (await pingRes.json()) as { retryItemIds?: string[] };
+          if (Array.isArray(pingJson.retryItemIds)) {
+            retryItemIds = pingJson.retryItemIds.filter((x): x is string => typeof x === 'string');
+          }
+        } catch {
+          // ignore malformed ping reply
+        }
 
         // Also pull latest backup.bson when idle so Employee sees Admin's green ticks automatically
         if (!this.uploading) {
@@ -3463,7 +3561,7 @@ export class SyncManager {
         this.adminOnline = true;
         this.lastError = null;
         await this.emitStatus();
-        await this.uploadPendingBackups();
+        await this.uploadPendingBackups(retryItemIds.length > 0 ? retryItemIds : undefined);
         return { ok: true, syncedCount: 0 };
       }
 

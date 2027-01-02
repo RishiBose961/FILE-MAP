@@ -362,6 +362,7 @@ function registerIpcHandlers() {
     }
     const syncStatus = await getSyncManager().getStatus()
     const myDeviceId = await getStore().getDeviceId()
+    const myIp = syncStatus.localIps?.[0] || undefined
     const chosenDest = resolveBackupDestination(current, { destinationId })
     const canAutoBackup = syncStatus.role !== 'employee' && Boolean(chosenDest?.path)
     const existingPaths = new Set(current.items.map((i) => i.sourcePath))
@@ -374,6 +375,8 @@ function registerIpcHandlers() {
         kind: 'file',
         destinationId: chosenDest?.id ?? null,
         ownerDeviceId: myDeviceId,
+        ownerIp: myIp,
+        lastAttemptAt: new Date().toISOString(),
         backedUp: false,
         lastBackedUpAt: null,
         backupTargetPath: null,
@@ -427,6 +430,7 @@ function registerIpcHandlers() {
     }
     const syncStatus = await getSyncManager().getStatus()
     const myDeviceId = await getStore().getDeviceId()
+    const myIp = syncStatus.localIps?.[0] || undefined
     const chosenDest = resolveBackupDestination(current, { destinationId })
     const canAutoBackup = syncStatus.role !== 'employee' && Boolean(chosenDest?.path)
     const existingPaths = new Set(current.items.map((i) => i.sourcePath))
@@ -439,6 +443,8 @@ function registerIpcHandlers() {
         kind: 'folder',
         destinationId: chosenDest?.id ?? null,
         ownerDeviceId: myDeviceId,
+        ownerIp: myIp,
+        lastAttemptAt: new Date().toISOString(),
         backedUp: false,
         lastBackedUpAt: null,
         backupTargetPath: null,
@@ -525,10 +531,13 @@ function registerIpcHandlers() {
         onProgress: (p) => emitBackupProgress(p),
       })
       const copiedAny = res.copiedFiles > 0 || res.skippedFiles > 0 || res.totalFiles === 0
+      const nowIso = new Date().toISOString()
       return {
         ...item,
         backedUp: res.ok,
-        lastBackedUpAt: copiedAny ? new Date().toISOString() : item.lastBackedUpAt,
+        lastAttemptAt: nowIso,
+        retryRequestedAt: null,
+        lastBackedUpAt: copiedAny ? nowIso : item.lastBackedUpAt,
         backupTargetPath: copiedAny ? targetPath : item.backupTargetPath,
         lastError: res.errorSummary,
       }
@@ -594,6 +603,103 @@ function registerIpcHandlers() {
       items: latest.items.map((item) => updatedById.get(item.id) ?? item),
     }))
     return { data: next, successCount, failCount }
+  })
+
+  ipcMain.handle('filemap:backup-restart-item', async (_event, id: string) => {
+    const syncStatus = await getSyncManager().getStatus()
+    if (syncStatus.role === 'employee') {
+      return getSyncManager().forceUploadItem(id)
+    }
+
+    const current = await getStore().loadBackupData()
+    const targetItem = current.items.find((i) => i.id === id)
+    if (!targetItem) {
+      return { data: current, ok: false, error: 'Backup item not found.' }
+    }
+
+    // If source file/folder is on this PC, run local backup immediately
+    if (existsSync(targetItem.sourcePath)) {
+      const dest = resolveBackupDestination(current, { item: targetItem })
+      let updatedItem: BackupItem
+      try {
+        const res = await performSingleBackup(targetItem, dest?.path || '')
+        updatedItem = { ...res, destinationId: dest?.id ?? targetItem.destinationId ?? null }
+      } finally {
+        scheduleClearBackupProgress(1200)
+      }
+      const next = await getStore().mutateBackupData((latest) => ({
+        ...latest,
+        items: latest.items.map((item) => (item.id === id ? updatedItem : item)),
+      }))
+      return {
+        data: next,
+        ok: updatedItem.backedUp,
+        error: updatedItem.lastError ?? undefined,
+      }
+    }
+
+    // Otherwise it belongs to an Employee PC — signal remote restart so it resumes immediately when online
+    const nowIso = new Date().toISOString()
+    getSyncManager().requestRemoteRetry(targetItem)
+    const next = await getStore().mutateBackupData((latest) => ({
+      ...latest,
+      items: latest.items.map((item) =>
+        item.id === id
+          ? {
+              ...item,
+              retryRequestedAt: nowIso,
+              lastAttemptAt: nowIso,
+              lastError: 'Restart requested by Admin — waiting for Employee PC to resume...',
+            }
+          : item
+      ),
+    }))
+    return { data: next, ok: true, remoteQueued: true }
+  })
+
+  ipcMain.handle('filemap:backup-restart-all-pending', async () => {
+    const syncStatus = await getSyncManager().getStatus()
+    if (syncStatus.role === 'employee') {
+      return getSyncManager().retryAllPendingBackups()
+    }
+
+    const current = await getStore().loadBackupData()
+    const pendingItems = current.items.filter((i) => !i.backedUp || Boolean(i.lastError))
+    let startedCount = 0
+    let remoteQueuedCount = 0
+    const updatedById = new Map<string, BackupItem>()
+    const nowIso = new Date().toISOString()
+
+    try {
+      for (const item of pendingItems) {
+        if (existsSync(item.sourcePath)) {
+          const dest = resolveBackupDestination(current, { item })
+          const res = await performSingleBackup(item, dest?.path || '')
+          updatedById.set(item.id, {
+            ...res,
+            destinationId: dest?.id ?? item.destinationId ?? null,
+          })
+          startedCount += 1
+        } else {
+          getSyncManager().requestRemoteRetry(item)
+          updatedById.set(item.id, {
+            ...item,
+            retryRequestedAt: nowIso,
+            lastAttemptAt: nowIso,
+            lastError: 'Restart requested by Admin — waiting for Employee PC to resume...',
+          })
+          remoteQueuedCount += 1
+        }
+      }
+    } finally {
+      scheduleClearBackupProgress(1200)
+    }
+
+    const next = await getStore().mutateBackupData((latest) => ({
+      ...latest,
+      items: latest.items.map((item) => updatedById.get(item.id) ?? item),
+    }))
+    return { data: next, startedCount, remoteQueuedCount }
   })
 
   ipcMain.handle('filemap:backup-download-item', async (_event, id: string) => {

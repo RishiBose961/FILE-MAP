@@ -15,9 +15,12 @@ import {
   HardDriveUpload,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
   Star,
   Trash2,
+  Wifi,
+  WifiOff,
 } from 'lucide-react';
 import type {
   BackupData,
@@ -25,6 +28,7 @@ import type {
   BackupFolderEntry,
   BackupItem,
   BackupProgress,
+  ConnectedClient,
   SyncRole,
 } from '../types';
 import {
@@ -167,6 +171,8 @@ export function BackupPage({ role, onNotify }: BackupPageProps) {
   // Multiple backup locations state
   const [myDeviceId, setMyDeviceId] = useState<string>('');
   const [localIps, setLocalIps] = useState<string[]>([]);
+  const [connectedClients, setConnectedClients] = useState<ConnectedClient[]>([]);
+  const [adminOnline, setAdminOnline] = useState<boolean>(true);
   const [selectedDestFilter, setSelectedDestFilter] = useState<string>('all');
   const [itemsPage, setItemsPage] = useState<number>(1);
   const [itemsPageSize, setItemsPageSize] = useState<number>(10);
@@ -206,9 +212,18 @@ export function BackupPage({ role, onNotify }: BackupPageProps) {
     window.fileMapApi
       .getSyncStatus()
       .then((s) => {
-        if (mounted) setLocalIps(s.localIps ?? []);
+        if (!mounted) return;
+        setLocalIps(s.localIps ?? []);
+        setConnectedClients(s.connectedClients ?? []);
+        setAdminOnline(Boolean(s.adminOnline));
       })
       .catch(() => {});
+    const unsubStatus = window.fileMapApi.onSyncStatusChanged((s) => {
+      if (!mounted) return;
+      setLocalIps(s.localIps ?? []);
+      setConnectedClients(s.connectedClients ?? []);
+      setAdminOnline(Boolean(s.adminOnline));
+    });
     window.fileMapApi
       .getDeviceId()
       .then((id) => {
@@ -225,6 +240,7 @@ export function BackupPage({ role, onNotify }: BackupPageProps) {
       mounted = false;
       unsub();
       unsubProgress();
+      unsubStatus();
     };
   }, []);
 
@@ -514,6 +530,48 @@ export function BackupPage({ role, onNotify }: BackupPageProps) {
     }
   };
 
+  const handleRestartItem = async (item: BackupItem) => {
+    if (!isEmployee && !hasAnyDestination) {
+      onNotify('Please add a backup location first');
+      return;
+    }
+    setBusyId(item.id);
+    try {
+      const res = await window.fileMapApi.restartBackupItem(item.id);
+      setBackup(res.data);
+      if (res.remoteQueued) {
+        onNotify(`Restart signal sent for "${item.name}" — waiting for Employee PC`);
+      } else if (res.ok) {
+        onNotify(`Backup completed for "${item.name}"`);
+      } else {
+        onNotify(res.error ?? `Failed to restart "${item.name}"`);
+      }
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleRestartAllPending = async () => {
+    if (!isEmployee && !hasAnyDestination) {
+      onNotify('Please add a backup location first');
+      return;
+    }
+    setBusyId('all');
+    try {
+      const res = await window.fileMapApi.restartAllPendingBackups();
+      setBackup(res.data);
+      const parts: string[] = [];
+      if (res.startedCount > 0) parts.push(`${res.startedCount} started`);
+      if (res.remoteQueuedCount > 0)
+        parts.push(`${res.remoteQueuedCount} restart signal(s) sent to Employee PCs`);
+      onNotify(
+        parts.length > 0 ? `Pending backups: ${parts.join(', ')}` : 'No pending backups to restart'
+      );
+    } finally {
+      setBusyId(null);
+    }
+  };
+
   const handleRunAll = async () => {
     if (!hasAnyDestination) {
       onNotify('Please add a backup location first');
@@ -706,6 +764,39 @@ export function BackupPage({ role, onNotify }: BackupPageProps) {
 
   const backedUpCount = visibleBackupItems.filter((i) => i.backedUp).length;
   const pendingCount = visibleBackupItems.length - backedUpCount;
+
+  const pendingOrFailedItems = useMemo(
+    () =>
+      visibleBackupItems.filter(
+        (i) => !i.backedUp || Boolean(i.lastError) || Boolean(i.retryRequestedAt)
+      ),
+    [visibleBackupItems]
+  );
+
+  const getItemDeviceIp = useCallback(
+    (item: BackupItem): string => {
+      if (item.ownerIp) return item.ownerIp;
+      const dest = destinations.find((d) => d.id === item.destinationId);
+      if (dest?.assignedIp) return dest.assignedIp;
+      if (localIps[0] && (!item.ownerDeviceId || item.ownerDeviceId === myDeviceId)) {
+        return localIps[0];
+      }
+      return 'Unknown IP';
+    },
+    [destinations, localIps, myDeviceId]
+  );
+
+  const isDeviceOnline = useCallback(
+    (ip: string, item: BackupItem): boolean => {
+      if (isEmployee) return adminOnline;
+      if (!item.ownerDeviceId || item.ownerDeviceId === myDeviceId) return true;
+      const client = connectedClients.find((c) => c.ip === ip);
+      if (!client) return false;
+      const ageMs = Date.now() - new Date(client.lastSeenAt).getTime();
+      return ageMs < 30000;
+    },
+    [isEmployee, adminOnline, myDeviceId, connectedClients]
+  );
 
   if (loading) {
     return (
@@ -1498,6 +1589,122 @@ export function BackupPage({ role, onNotify }: BackupPageProps) {
             </div>
           )}
 
+          {/* Pending / Paused / Failed Backups Info Panel with Device IP & Restart Button */}
+          {pendingOrFailedItems.length > 0 && (
+            <Card className="mb-5 border-amber-300 bg-amber-50/60 p-4">
+              <div className="mb-3 flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-start gap-2.5">
+                  <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-amber-100 text-amber-700">
+                    <AlertCircle size={17} />
+                  </div>
+                  <div>
+                    <div className="text-xs font-bold uppercase tracking-wider text-amber-900">
+                      Pending / Paused Backups ({pendingOrFailedItems.length})
+                    </div>
+                    <p className="text-[11px] text-amber-800/90">
+                      Items below are waiting, paused, or failed due to a network or file
+                      issue. Check the device IP and click <strong>Restart Backup</strong>{' '}
+                      to resume immediately.
+                    </p>
+                  </div>
+                </div>
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={busyId !== null || (!isEmployee && !hasAnyDestination)}
+                  onClick={() => void handleRestartAllPending()}
+                >
+                  <RotateCcw size={13} />
+                  Restart All Pending
+                </Button>
+              </div>
+
+              <div className="max-h-64 space-y-2 overflow-y-auto pr-1">
+                {pendingOrFailedItems.map((item) => {
+                  const ip = getItemDeviceIp(item);
+                  const online = isDeviceOnline(ip, item);
+                  const dest =
+                    destinations.find((d) => d.id === item.destinationId) ?? defaultDest;
+                  const isBusy = busyId === item.id || busyId === 'all';
+                  const hasIssue = Boolean(item.lastError);
+                  return (
+                    <div
+                      key={`pending-${item.id}`}
+                      className={cn(
+                        'flex flex-wrap items-center justify-between gap-3 rounded-xl border bg-white px-3.5 py-2.5',
+                        hasIssue && !item.retryRequestedAt
+                          ? 'border-destructive/30'
+                          : 'border-amber-200'
+                      )}
+                    >
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-2">
+                          {item.kind === 'folder' ? (
+                            <Folder size={15} className="shrink-0 text-amber-600" />
+                          ) : (
+                            <FileText size={15} className="shrink-0 text-primary" />
+                          )}
+                          <span className="truncate text-sm font-bold text-foreground">
+                            {item.name}
+                          </span>
+                          <Badge
+                            variant={online ? 'success' : 'secondary'}
+                            className="gap-1 font-mono text-[10px]"
+                            title={
+                              online
+                                ? 'Device is online / connected'
+                                : 'Device is offline or unreachable'
+                            }
+                          >
+                            {online ? <Wifi size={10} /> : <WifiOff size={10} />}
+                            IP: {ip}
+                            {isEmployee ? (online ? ' (Admin Online)' : ' (Admin Offline)') : online ? ' • Online' : ' • Offline'}
+                          </Badge>
+                          {dest && (
+                            <Badge variant="secondary" className="text-[10px]">
+                              {dest.name}
+                            </Badge>
+                          )}
+                        </div>
+                        <div
+                          className={cn(
+                            'mt-1 text-xs',
+                            item.retryRequestedAt
+                              ? 'font-medium text-sky-700'
+                              : hasIssue
+                              ? 'font-medium text-destructive'
+                              : 'text-muted-foreground'
+                          )}
+                        >
+                          {item.lastError || 'Waiting for backup to start (on hold / pending).'}
+                        </div>
+                        {(item.lastAttemptAt || item.retryRequestedAt) && (
+                          <div className="mt-0.5 text-[10.5px] text-muted-foreground">
+                            Last attempt: {formatDateTime(item.lastAttemptAt ?? item.retryRequestedAt ?? null)}
+                          </div>
+                        )}
+                      </div>
+
+                      <Button
+                        type="button"
+                        size="xs"
+                        variant={hasIssue && !item.retryRequestedAt ? 'default' : 'outline'}
+                        disabled={isBusy || (!isEmployee && !hasAnyDestination)}
+                        onClick={() => void handleRestartItem(item)}
+                        title="Restart / resume this paused backup immediately"
+                      >
+                        <RotateCcw size={12} className={cn(isBusy && 'animate-spin')} />
+                        {item.retryRequestedAt && !isEmployee
+                          ? 'Re-send Restart'
+                          : 'Restart Backup'}
+                      </Button>
+                    </div>
+                  );
+                })}
+              </div>
+            </Card>
+          )}
+
           {/* Backup Items Table */}
           {visibleBackupItems.length === 0 ? (
             <Card className="mx-auto mt-6 flex max-w-lg flex-col items-center gap-3 border-dashed border-slate-300 p-10 text-center">
@@ -1654,6 +1861,9 @@ export function BackupPage({ role, onNotify }: BackupPageProps) {
                             title={item.sourcePath}
                           >
                             {item.sourcePath}
+                          </div>
+                          <div className="mt-0.5 font-mono text-[10.5px] text-slate-500">
+                            IP: {getItemDeviceIp(item)}
                           </div>
                         </TableCell>
 

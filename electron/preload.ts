@@ -79,6 +79,9 @@ const fileMapApi: FileMapApi = {
   removeBackupItem: (id: string) => ipcRenderer.invoke('filemap:backup-remove-item', id),
   runBackupItem: (id: string) => ipcRenderer.invoke('filemap:backup-run-item', id),
   runBackupAll: () => ipcRenderer.invoke('filemap:backup-run-all'),
+  restartBackupItem: (id: string) => ipcRenderer.invoke('filemap:backup-restart-item', id),
+  restartAllPendingBackups: () =>
+    ipcRenderer.invoke('filemap:backup-restart-all-pending'),
   downloadBackupItem: (id: string) =>
     ipcRenderer.invoke('filemap:backup-download-item', id),
   browseBackupFolder: (id: string, subPath = '') =>
